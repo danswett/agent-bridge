@@ -74,8 +74,8 @@ Slipgates mints a credential per session at launch. A script has no session, so 
 The remaining sections retain the broader proposal. #2346 did not itself implement script send,
 launch, the mint/revoke commands (they landed later as #2286, PR 2582 and #2820), signed registry
 records or a fleet-script rollout.
-Rotation retires the older hash only after the newer token completes an audited fleet read;
-a handshake, failed audit, invalid lookup or failed roster read leaves both hashes intact.
+Rotation retires the older hash only after the newer token completes a fleet read (not audited
+since #10743); a handshake, invalid lookup or failed roster read leaves both hashes intact.
 An expired, revoked or faulted-store connection is refused and logged, never treated as a person.
 
 ## 3. Decision: a limit on the existing credential, with a new binding
@@ -281,14 +281,14 @@ revocable at the machine in one app press.
   scheduled process must use the minting Windows user and read/unprotect the file on each run. Do not
   copy the store, file or token between hosts, export it into session environments, or include it in bundles.
 * **Audit before use.** Presentations and scope refusals append one row by script principal;
-  fleet reads append one attempt even for invalid input or an unavailable registry.
+  fleet reads (`fleet.list`, `fleet.find`) are read-only lookups and append nothing (#10743).
   Invalid sends append one refusal; valid sends retain their existing attempt and terminal
   outcome rows. Separately granted fleet launches audit credential admission/refusal without
   replacing launch-history evidence. None includes token or message text.
   Missing/unwritable audit refuses use.
   Audit-only hash/name attribution for recently revoked credentials is bounded and in-memory;
   after restart, an unknown/deleted token cannot be attributed to a credential name.
-  Rotate with the app's Rotate press, verify an audited fleet read, then retire the
+  Rotate with the app's Rotate press, verify a fleet read, then retire the
   old consumer. Revoke with the app's Revoke press if compromised. HA-token retirement
   remains separate work after fleet cutover validation.
 * **No Apple host yet.** Apple machines are out for now (epic #1396), and the session

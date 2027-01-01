@@ -55,7 +55,7 @@ public sealed partial class FleetStopTests
         Assert.Equal(0, result.Exit);
         Assert.Equal((1, 1), (roster.Reads, injector.Calls));
         Assert.Empty(result.Error);
-        Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp && row.Outcome == "attempted");
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp);
     }
 
     [Fact]

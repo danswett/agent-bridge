@@ -81,7 +81,7 @@ public sealed partial class FleetListTests
     }
 
     [Fact]
-    public async Task A_change_between_pages_is_invisible_and_each_page_is_audited()
+    public async Task A_change_between_pages_is_invisible_and_no_page_writes_an_audit_row()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
@@ -94,7 +94,7 @@ public sealed partial class FleetListTests
         Assert.Equal(second.GetRawText(), (await List(op, chan, Next(next))).GetRawText());
         Assert.Single(roster.SeenFresh);
         Assert.Equal(3, audited.Count);
-        Assert.Equal(3, Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadAllLines).Count(l => l.Contains("fleet.list")));
+        Assert.Empty(Directory.Exists(Path.Combine(root, "audit")) ? Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl") : []);
     }
 
     [Theory, InlineData(false), InlineData(true)]

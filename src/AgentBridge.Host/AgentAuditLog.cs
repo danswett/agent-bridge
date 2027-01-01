@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -9,6 +10,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Transport;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
@@ -222,6 +224,8 @@ public sealed partial class AgentAuditLog
                 if (used > limit - data.Length - (torn ? 1 : 0) - reserve) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
+                // Taken before the write, so the append advances only a memo that still describes the file it is about to extend.
+                var before = Exists(file) ? StampOf(file) : null;
                 using (var stream = OpenForAppend(file, options, onFailure))
                 {
                     // A crash mid-write can leave a partial line: start on a fresh one so it can't swallow this event.
@@ -231,12 +235,15 @@ public sealed partial class AgentAuditLog
                 }
                 if (OperatingSystem.IsWindows()) { NarrowFileWindows(file); }
                 else { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+                Advance(folder, launch, file, before, length);
                 if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault); }
                 RememberReservation(folder, file, line);
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
                 if (failing) { failing = false; log("agent audit log is writing again"); }
-                // The line is already written: a retention fault is its own problem, not a lost event.
-                try { if (!launch) { Retain(folder, now); retentionFailing = false; } }
+                // The line is already written: a retention fault is its own problem, not a lost event. Retention reuses this
+                // append's own check of the agents chain (#10743) only when it proved the chain whole ("none"): checking it
+                // again under the lock re-read the whole history. Any other answer is checked again, as before.
+                try { if (!launch) { Retain(folder, now, chainProven: anchored && fault == "none"); retentionFailing = false; } }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
                     if (!retentionFailing) { retentionFailing = true; log($"agent audit log could not trim old files: {e.GetType().Name}"); }
@@ -336,14 +343,21 @@ public sealed partial class AgentAuditLog
 
     // Chain-verification rows only, excluding retention's ScanRuns parsing under the same append lock.
     [ThreadStatic] internal static long ChainRowsRead;
+    // Bytes read through Window on this thread: the chain check's rows, and before #10743 its prefix re-hash.
+    [ThreadStatic] internal static long ChainBytesRead;
 
-    // Every append checks both chains (and retention a third time), and fleet.list appends one row per call, so parsing all
-    // retained days each time made a call cost O(history). A chain check therefore remembers, per day file, the state it
-    // proved at the file's last LF, bound to the SHA-256 of those bytes and to the state entering the file. A later check
-    // hashes that prefix and parses only the rows after it; changed bytes, a different entering state or a shorter file
-    // parse the file from its first byte as before. Only proven states are kept, so the verdict is unchanged.
+    // Parsing all retained days on every append made an append cost O(history). A chain check therefore remembers, per day
+    // file, the state it proved at the file's last LF and the state entering the file, and a later check parses only the rows
+    // after it. #10743: the memo used to be trusted only after re-hashing the file up to that LF, 2-3 passes over ~60 MB per
+    // append under the audit lock, which held the lock half the time and failed other appenders closed. It is now trusted only
+    // while the file is unchanged since it was proven: the same file (Stamp), the same length and change time, and the same
+    // last proven line. Growth alone is never trusted, because an edit made beside it would hide in it (Copilot on #10750):
+    // this host's own append instead carries the memo forward to the file it just wrote (Advance), and any other writer's
+    // change parses the file from its first byte. A file whose identity or change time cannot be read is never trusted. This
+    // check is integrity against damage, not authenticity: a same-user writer able to rewrite a middle row without changing
+    // these could equally rewrite the chain and its head. Verify and compaction still parse every row in full.
     readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment);
-    sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Sha256, ChainState State);
+    sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Tail, ChainState State, string Id, long Length, string Changed);
     static readonly Dictionary<string, Dictionary<bool, ImmutableDictionary<string, ChainMemo>>> Proven = new(StringComparer.Ordinal);
     static readonly Queue<string> ProvenOrder = new();
 
@@ -369,6 +383,7 @@ public sealed partial class AgentAuditLog
             var read = inner.Read(buffer[..(int)Math.Min(buffer.Length, left)]);
             if (read == 0) { throw new EndOfStreamException("the audit file shrank while it was read"); }
             left -= read;
+            ChainBytesRead += read;
             sha?.AppendData(buffer[..read]);
             return read;
         }
@@ -464,18 +479,16 @@ public sealed partial class AgentAuditLog
                     var length = stream.Length;
                     var boundary = PreviousNewline(stream, length) + 1;
                     var entry = State();
-                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    // A snapshot's day is read through the handle it holds, which keeps the file's identity.
+                    var held = stream is FileStream opened ? opened.SafeFileHandle : Seen(file, out var day) is { } snapshot ? snapshot.Handle(day) : null;
+                    var stamp = held is null ? null : Stamp(held);
                     var from = 0L;
-                    if (known.TryGetValue(name, out var memo) && memo.Entry == entry && memo.Boundary <= boundary)
-                    {
-                        stream.Position = 0;
-                        new Window(stream, memo.Boundary, sha).CopyTo(Stream.Null);
-                        if (sha.GetCurrentHash().AsSpan().SequenceEqual(memo.Sha256))
-                        { (previous, chained, legacy, gated, index, fragment) = memo.State; from = memo.Boundary; }
-                        else { sha.GetHashAndReset(); }
-                    }
-                    foreach (var raw in Lines(stream, from, boundary, sha)) { if (!Row(raw)) { return false; } }
-                    if (boundary > 0) { proven[name] = new(entry, boundary, sha.GetHashAndReset(), State()); }
+                    if (stamp is { } current && known.TryGetValue(name, out var memo) && memo.Entry == entry && memo.Id == current.Id
+                        && length == memo.Length && current.Changed == memo.Changed && memo.Boundary <= boundary
+                        && LastLine(stream, memo.Boundary).AsSpan().SequenceEqual(memo.Tail))
+                    { (previous, chained, legacy, gated, index, fragment) = memo.State; from = memo.Boundary; }
+                    foreach (var raw in Lines(stream, from, boundary, null)) { if (!Row(raw)) { return false; } }
+                    if (boundary > 0 && stamp is { } proved) { proven[name] = new(entry, boundary, LastLine(stream, boundary), State(), proved.Id, length, proved.Changed); }
                     // As File.ReadLines with SkipLast: a last line without its LF is not a record yet.
                     foreach (var raw in Lines(stream, boundary, length, null).SkipLast(boundary < length ? 1 : 0)) { if (!Row(raw)) { return false; } }
                     return true;
@@ -819,6 +832,93 @@ public sealed partial class AgentAuditLog
         return (Hash(bytes), true);
     }
 
+    // A day file's identity and the time of its last change, or null where either cannot be read, so its memo is never trusted.
+    // Windows: volume, file index (its sequence half changes when a record is reused) and creation time, then last-write and
+    // change time. Linux: device and inode, then mtime and ctime. ext4 hands a freed inode straight to the next new file, so a
+    // day deleted and written again keeps its number (#10743, found on Linux CI); ctime, which no caller can set back, still
+    // tells them apart, and so does Windows' change time, which an edit moves even when the write time is restored.
+    static (string Id, string Changed)? Stamp(SafeFileHandle handle)
+    {
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                return GetFileInformationByHandle(handle, out var info) && GetFileInformationByHandleEx(handle, 0, out var basic, (uint)Marshal.SizeOf<FileBasicInfo>())
+                    ? ($"{info.VolumeSerialNumber:x8}:{info.FileIndexHigh:x8}{info.FileIndexLow:x8}:{info.CreationHigh:x8}{info.CreationLow:x8}",
+                        $"{basic.LastWriteTime:x}:{basic.ChangeTime:x}") : null;
+            }
+            if (!OperatingSystem.IsLinux()) { return null; }
+            // struct stat on x64 and arm64 alike: st_dev at 0, st_ino at 8, st_mtim at 88 and st_ctim at 104 (seconds, nanoseconds).
+            var stat = new byte[256];
+            if (FStat((int)handle.DangerousGetHandle(), stat) != 0) { return null; }
+            long At(int offset) => BitConverter.ToInt64(stat, offset);
+            return ($"{BitConverter.ToUInt64(stat, 0):x}:{BitConverter.ToUInt64(stat, 8):x}", $"{At(88)}.{At(96)}:{At(104)}.{At(112)}");
+        }
+        catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException) { return null; }
+    }
+
+    // BY_HANDLE_FILE_INFORMATION: each FILETIME is two DWORDs, so nothing in it is padded.
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInformation
+    {
+        public uint FileAttributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileBasicInfo
+    {
+        public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+        public uint FileAttributes;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation information);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass, out FileBasicInfo information, uint size);
+
+    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    static extern int FStat(int descriptor, byte[] stat);
+
+    static (string Id, string Changed)? StampOf(string file)
+    {
+        using var handle = File.OpenHandle(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return Stamp(handle);
+    }
+
+    // Under the append lock, after this host appended to file: a memo that still matched the file just before the write now
+    // describes the file as written, so the rows past its boundary are parsed next time and nothing before it is. A memo that
+    // no longer matched stays as it was, and never matches again. What another writer changes between the write and the stamp
+    // taken after it is blessed with the write: that window is this process's own, inside the lock.
+    static void Advance(string folder, bool launch, string file, (string Id, string Changed)? before, long length)
+    {
+        if (before is null) { return; }
+        var key = Path.GetFullPath(folder);
+        var name = Path.GetFileName(file);
+        lock (Proven)
+        {
+            if (!Proven.TryGetValue(key, out var streams) || !streams.TryGetValue(launch, out var known)
+                || !known.TryGetValue(name, out var memo) || memo.Id != before.Value.Id || memo.Changed != before.Value.Changed
+                || memo.Length != length) { return; }
+            var after = StampOf(file);
+            streams[launch] = after is { } now && now.Id == memo.Id
+                ? known.SetItem(name, memo with { Length = new FileInfo(file).Length, Changed = now.Changed }) : known.Remove(name);
+        }
+    }
+
+    // The SHA-256 of the line that ends at end (its LF included), for a chain memo's boundary.
+    static byte[] LastLine(Stream stream, long end)
+    {
+        var start = PreviousNewline(stream, end - 1) + 1;
+        stream.Position = start;
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        new Window(stream, end - start, sha).CopyTo(Stream.Null);
+        return sha.GetHashAndReset();
+    }
+
     static long PreviousNewline(Stream stream, long position)
     {
         Span<byte> buffer = stackalloc byte[4096];
@@ -953,13 +1053,15 @@ public sealed partial class AgentAuditLog
         return new(active.Length, active.Count(r => now - newest[r] > AbandonedAfter), held);
     }
 
-    int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false)
+    // chainProven: the caller's Continuity of the agents stream, under this lock just before it wrote one row of its own, was
+    // "none", which needs both a clean head and an intact chain.
+    int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false, bool chainProven = false)
     {
         var expected = ReadHead(folder, false);
         // The profile answer: a break in either stream holds retention, as when one head carried both (#7041 A2). The launches stream
         // is asked live, as Compact does: its head stores a break only on its next append.
-        if (expected is not null && (HeadFault(folder, false) == "coverage-break" || Continuity(profile, true, log) == "coverage-break"
-            || !VerifyProfile(profile, false, log, chainOnly: true).Intact))
+        if (expected is not null && (!chainProven && HeadFault(folder, false) == "coverage-break" || Continuity(profile, true, log) == "coverage-break"
+            || !chainProven && !VerifyProfile(profile, false, log, chainOnly: true).Intact))
         { log("agent audit retention skipped: coverage-break or unverifiable chain"); return 0; }
         var today = now.UtcDateTime.Date;
         var files = new List<(DateTime Day, FileInfo Info)>();
