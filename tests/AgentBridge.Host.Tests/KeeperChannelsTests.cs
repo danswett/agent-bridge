@@ -26,7 +26,13 @@ public sealed class KeeperChannelsTests
         public string PeerKind => "keeper";
         public bool IsOpen => !Closing.Task.IsCompleted;
         public Task Closed => Closing.Task;
-        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Fails is { } e ? Task.FromException<long>(e) : Stalls ? Stall(name, ct) : Send(name);
+        // #10759 review: the probe id each probe carried, in send order.
+        public readonly List<string> Probes = [];
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default)
+        {
+            if (data is System.Text.Json.Nodes.JsonObject { } o && o["probe"]?.GetValue<string>() is { } probe) { Probes.Add(probe); }
+            return Fails is { } e ? Task.FromException<long>(e) : Stalls ? Stall(name, ct) : Send(name);
+        }
         async Task<long> Stall(string name, CancellationToken ct) { Sent.Add(name); await Task.Delay(Timeout.Infinite, ct); return 0; }
         Task<long> Send(string name) { Sent.Add(name); return Task.FromResult(0L); }
     }
@@ -803,6 +809,26 @@ public sealed class KeeperChannelsTests
         fresh.Closing.SetResult();
         Assert.Equal(KeeperEndAnswer.Unanswered, await asked);
         Assert.Null(await channels.EndIfBetweenAsync(request, default));
+    }
+
+    // #10759 review: each probe carries its own id and takes only an answer echoing it: a late answer to a probe that timed out, arriving
+    // while a later probe waits, is refused and never answers the later one.
+    [Fact]
+    public async Task A_late_answer_to_a_timed_out_probe_never_answers_the_next()
+    {
+        var channels = new KeeperChannels(s => s == Session ? request : null) { EndAnswer = TimeSpan.FromMilliseconds(200) };
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        Assert.NotNull(channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, ends: KeeperEndIfBetween.Ends, probe: true)), DateTimeOffset.UtcNow));
+        JsonElement Probed(bool between, string? probe) => JsonSerializer.SerializeToElement(KeeperEndIfBetween.Payload(request, between, null, probe));
+
+        Assert.Equal(KeeperEndAnswer.Unanswered, await channels.ProbeBetweenAsync(request, default));
+        var second = channels.ProbeBetweenAsync(request, default);
+        Assert.Equal(2, keeper.Probes.Distinct().Count());
+        Assert.Equal("unexpected", Reason(channels.EndResult(keeper, Probed(true, keeper.Probes[0]))));
+        Assert.Equal("bad-argument", Reason(channels.EndResult(keeper, JsonSerializer.SerializeToElement(new { request = request.ToString("D"), result = KeeperEndIfBetween.Between }))));
+        Assert.Equal("taken", Result(channels.EndResult(keeper, Probed(false, keeper.Probes[1]))));
+        Assert.Equal(new KeeperEndAnswer(false, null), await second);
     }
 
     // #9796 review: the answer's bound starts before the send, so a keeper that stops reading holds the ask no longer than EndAnswer.

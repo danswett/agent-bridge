@@ -1002,8 +1002,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 throw new TurnsBusyException(loading,
                     $"{loading} headless session{(loading == 1 ? " is" : "s are")} still loading a resumed session", resumed: held is not null);
             }
+            // #10759 review: the keepers, their connections and which answer the probe, read in one step; one missing from the probe map is
+            // never skipped (NotBetweenAsync).
+            var (linked, probing) = Channels.Snapshot();
             var earlier = StillAwaited([]);
-            var keepers = Connected(current);
+            var keepers = Connected(current, linked);
             List<KeeperHold> suspended;
             List<Guid> unlinked = [];
             if (held is null)
@@ -1072,12 +1075,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 holds = [];
                 if (suspended.Count == 0) { return Earlier(earlier); }
             }
-            using var bound = new CancellationTokenSource(EndSend);
             // 7HWbua: a press never refuses for a missed end or an open turn; each keeper suspended here runs from the installation (or is
             // unreadable), so it is sent keeper.end outright (over its turn), the install ends it, and its row stays suspended for the new host
             // to resume. A keeper registered but not connected (unlinked) is not asked. An unattended install still refuses.
             var press = held?.OverTurns == true;
             var asked = suspended.Where(h => !unlinked.Contains(h.Request)).ToList();
+            // #10759: an update that may refuse asks first, of every keeper that can be probed, whether it is between turns, and asks none to
+            // end until all have said so: one in a turn, silent or unreached refuses the stop with every session given back as it was, so a
+            // refused update ends none.
+            if (!press && await NotBetweenAsync([.. asked.Select(h => (h.Request, h.Session))], probing, ct) is { } blocked)
+            {
+                if (Release(current, suspended) is { } lost) { LinkLost?.Invoke(lost); }
+                Track(current, suspended);
+                log($"not stopping for the update yet: {blocked}; no session was ended");
+                throw new TurnsBusyException(1, blocked, resumed: true);
+            }
+            using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(asked.Select(h => press ? PressEndAsync(h.Request, bound.Token) : EndForUpdateAsync(h.Request, bound.Token, ct)));
             if (asked.Zip(sent).Where(s => s.Second.Open).ToList() is { Count: > 0 } open)
             {
@@ -1210,6 +1223,69 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     {
         try { return (await Channels.EndAsync(request, bound), false, null); }
         catch (Exception e) when (e is not OutOfMemoryException) { return (false, false, null); }
+    }
+
+    // #10759: the first of these keepers that did not say, within EndSend, that it is between turns, said for the log; null when every one
+    // did. #10759 review: probing is read in one step with the list, and a keeper missing from it is never skipped: one whose link is gone
+    // since, or that says only since that it answers the probe, is first. Only one that still does not (an older keeper) is left to be asked
+    // to end as before. The rest are asked at once, each on its connection then; one in a turn, silent, unreached or replaced is next.
+    async Task<string?> NotBetweenAsync(IReadOnlyList<(Guid Request, string Session)> keepers, IReadOnlyDictionary<Guid, AgentBridge.Transport.IProtocolChannel> probing,
+        CancellationToken ct)
+    {
+        static string Named(string session) => $"headless session {session[..Math.Min(8, session.Length)]}";
+        var (open, now) = Channels.Snapshot();
+        if (keepers.FirstOrDefault(k => !probing.ContainsKey(k.Request) && (!open.Contains(k.Request) || now.ContainsKey(k.Request))) is { Session: { } late } missing)
+        {
+            return open.Contains(missing.Request) ? $"{Named(late)} said it answers the probe only after the update read its keepers" : $"{Named(late)} lost its link to the host";
+        }
+        var probed = keepers.Where(k => probing.ContainsKey(k.Request)).ToList();
+        if (probed.Count == 0) { return null; }
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bound.CancelAfter(EndSend);
+        var answers = await Task.WhenAll(probed.Select(async k =>
+        {
+            try { return await Channels.ProbeBetweenAsync(k.Request, bound.Token, probing[k.Request]); }
+            catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+        }));
+        for (var i = 0; i < probed.Count; i++)
+        {
+            if (answers[i] is { Ending: true }) { continue; }
+            return answers[i] is { Answered: true } a ? $"{Named(probed[i].Session)} found turn {a.Turn ?? "?"} open" : $"{Named(probed[i].Session)} did not say whether it is between turns";
+        }
+        return null;
+    }
+
+    // #10759: why an update's stop would be refused now for its headless sessions, or null; asked by an Update now before its departure
+    // commits (UpdateService), since a committed departure is never given back. A resume still loading, a keeper an earlier attempt suspended
+    // still running (#10759 review: the stop is not complete while it is), work in flight or a reported open turn on any session, or a keeper
+    // that is not between turns; nothing is suspended or ended. The caller's cancellation is thrown, never said as a keeper's silence.
+    public async Task<string?> UpdateBlockerAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            if (Existing() is not { } current) { return null; }
+            if (Loading(current) is > 0 and var loading) { return $"{loading} headless session(s) still loading a resumed session"; }
+            var (linked, probing) = Channels.Snapshot();
+            if (StillAwaited([]).Count is > 0 and var earlier) { return $"{earlier} headless keeper(s) an earlier attempt suspended have not exited"; }
+            var keepers = Connected(current, linked).Select(k => (Request: k.Key, Session: current.Launch(k.Key)?.Session)).Where(k => k.Session is not null)
+                .Select(k => (k.Request, Session: k.Session!))
+                // #10759 review: and the keepers an update holds (carried after a refused try, or held now), still suspended under that hold:
+                // the stop takes them, so they are checked too; the holds are left as they are.
+                .Concat(holding.Values.Select(h => h.Hold).Where(h => current.Launch(h.Request) is { Suspended: true }).Select(h => (h.Request, h.Session)))
+                .DistinctBy(k => k.Request).ToList();
+            var now = clock();
+            if (keepers.FirstOrDefault(k => current.TurnInFlight(k.Session) || Channels.TurnOf(k.Session, now) is not null) is { Session: { } busy })
+            {
+                return $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
+            }
+            var blocked = await NotBetweenAsync(keepers, probing, ct);
+            ct.ThrowIfCancellationRequested();
+            return blocked;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException and not OperationCanceledException)
+        {
+            return $"its headless sessions could not be read ({e.GetType().Name})";
+        }
     }
 
     async Task<(bool Sent, bool Open, string? Turn)> EndForUpdateAsync(Guid request, CancellationToken bound, CancellationToken ct)
@@ -1369,7 +1445,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         : Channels.ReportedTurnOf(session) is { } last
             ? $"last reported a turn open since {last.Turn.Since.UtcDateTime:HH:mm:ss}Z and has since stopped confirming its state"
             : "has work in flight its keeper has not reported finished";
-    Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
+    Dictionary<Guid, string> Connected(InboxStore current) => Connected(current, Channels.Connected());
+    Dictionary<Guid, string> Connected(InboxStore current, IReadOnlyList<Guid> linked) => linked
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
 

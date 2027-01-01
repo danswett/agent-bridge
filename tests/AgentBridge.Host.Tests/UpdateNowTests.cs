@@ -58,6 +58,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     HaltPolicySnapshot? policy;
     Exception? policyFailure;
     Func<CancellationToken, Task<HaltPolicySnapshot>>? readPolicy;
+    string? headlessBlocker;
 
     public async Task InitializeAsync()
     {
@@ -94,7 +95,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
             ReadOnly = () => readOnly,
             ReadHaltPolicy = ct => readPolicy is { } read ? read(ct) : policyFailure is { } error ? Task.FromException<HaltPolicySnapshot>(error)
                 : Task.FromResult(policy ?? new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true)),
-            Now = composed.UpdateNow(sessions, folder),
+            Now = composed.UpdateNow(sessions, folder) with { HeadlessBlocker = _ => Task.FromResult(headlessBlocker) },
             DepartWait = TimeSpan.Zero,
         };
         updates.Attach(host.Relay);
@@ -272,6 +273,25 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
         var audit = Assert.Single(log, l => l.StartsWith("restart for update: 0.4.0 to 0.5.0, asked from pwa ", StringComparison.Ordinal));
         Assert.EndsWith($", bad-release protection {said}: the person pressed through the warning", audit, StringComparison.Ordinal);
+    }
+
+    // #10759: a headless session an update's stop would refuse for keeps an Update now from departing: it waits, nothing is committed (no
+    // departure for the watchdog to find stuck and restart the host over) and the host keeps serving; once it is between turns, the same press departs.
+    [Fact]
+    public async Task An_update_now_a_headless_turn_would_refuse_waits_without_committing_a_departure()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        headlessBlocker = "headless session 9f4b7b9c found turn ? open";
+        var waiting = await updates.DepartAsync(RequestOf(press));
+        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), (waiting.Outcome, waiting.Code));
+        Assert.Equal(DepartureState.None, composed.Lifecycle.Departure.State);
+        Assert.Contains("update now: not departing yet: headless session 9f4b7b9c found turn ? open", log);
+        Assert.DoesNotContain(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+
+        headlessBlocker = null;
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
     }
 
     // Anything without a person's press through the warning still refuses on a stale or unreadable policy.

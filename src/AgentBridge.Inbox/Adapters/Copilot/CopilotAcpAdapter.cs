@@ -166,7 +166,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // held to go next, a user.message or turn start not yet followed by session.idle, or background work. Also false while turn state is
     // unknown: no session yet (lifecycle events are still held) or the transport lost (a runtime turn's end can no longer be seen). Otherwise
     // true, and from then on (idempotent) no prompt is sent or steered. A turn the runtime starts on its own after this is not refused; the keeper ends the runtime next.
-    public bool TryCloseBetweenTurns(out string? open)
+    public bool TryCloseBetweenTurns(out string? open) => BetweenTurns(out open, close: true);
+    // #10759 (keeper.between-turns): the same decision, closing nothing.
+    public bool IsBetweenTurns(out string? open) => BetweenTurns(out open, close: false);
+    bool BetweenTurns(out string? open, bool close)
     {
         lock (gate)
         {
@@ -174,7 +177,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (closing) { return true; }
             if (sessionId is null || lost) { return false; }
             if (open is not null || steering || holdPrompts > 0 || held.Count > 0 || stirred || Background > 0) { return false; }
-            closing = true;
+            closing = close;
             return true;
         }
     }

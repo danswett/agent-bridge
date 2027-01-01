@@ -1091,7 +1091,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Stopping = stop.Token,
         ReadOnly = ServeReadOnly,
         OfferedReadOnly = OfferedReadOnly,
-        Now = composed.UpdateNow(source, identity.Folder),
+        Now = composed.UpdateNow(source, identity.Folder) with { HeadlessBlocker = headless.UpdateBlockerAsync },
     };
     // The content-free journal (#737), one per host, and "Diagnose this machine" (#802,
     // docs/protocol/v1-diagnostics.md): only a device pinned here as a person's reads it, with a
