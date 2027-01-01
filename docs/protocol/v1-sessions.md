@@ -1987,7 +1987,7 @@ person sets every host in one tap instead of editing each `config.json`, a clien
 `enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
 `agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
 launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
-`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), `chiefSession` to `chief-seat.json` beside `config.json` (the session's launch-recorded process this host seats as the Chief for `agents.chiefRole`, audited `manage.chief.seat` before anything is written; `null` clears it), and `rolesSha256` to `fleet.roles`: the whole role catalog
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), `chiefSession` to `chief-seat.json` beside `config.json` (the session's launch-recorded process this host seats as the Chief for `agents.chiefRole`, or a live session in an approved workspace whose launch record was lost, recorded as it is seated, never a one-shot or non-lead role (owner Dec 31, 2026 22:05 PT), audited `manage.chief.seat` before anything is written; `null` clears it), and `rolesSha256` to `fleet.roles`: the whole role catalog
 travels beside the command as `data.roles`, JSON text of at most 48 KiB, and the signed `rolesSha256` (the SHA-256 of
 its UTF-8 bytes, 64 lowercase hex) binds it to the press. A catalog without the hash, the hash without a catalog, or a
 catalog that is not the one signed is `bad-args`; one that would not load as `fleet.roles` (`agent-bridge-host fleet roles`) is
