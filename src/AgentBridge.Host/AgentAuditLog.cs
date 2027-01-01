@@ -184,7 +184,7 @@ public sealed partial class AgentAuditLog
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
                 { Retain(folder, now, ageOnly: true); }
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
-                { Compact(folder, now, required, grant); reserve = CompletionReserve(folder, line); }
+                { CompactUnlessFutile(folder, now, required, grant); reserve = CompletionReserve(folder, line); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 // #7041 A2: each head keeps its own stream's fault; a fault in the other stream must not stick to this one.
@@ -236,6 +236,7 @@ public sealed partial class AgentAuditLog
                 if (OperatingSystem.IsWindows()) { NarrowFileWindows(file); }
                 else { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
                 Advance(folder, launch, file, before, length);
+                AdvanceReads(folder, launch, file, before, length);
                 if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault); }
                 RememberReservation(folder, file, line);
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
@@ -510,7 +511,19 @@ public sealed partial class AgentAuditLog
                             Proven[memoKey] = streams = [];
                             ProvenOrder.Enqueue(memoKey);
                         }
-                        streams[launch] = proven.ToImmutable();
+                        var fresh = proven.ToImmutable();
+                        // A snapshot's proof can be older than a memo this host's append advanced after the snapshot was taken
+                        // (Copilot on #10750): it never replaces a longer memo of the same file, nor drops one for a day the
+                        // snapshot did not see, or the next append would parse that whole day again under the lock.
+                        if (view is not null && streams.TryGetValue(launch, out var current))
+                        {
+                            foreach (var (day, memo) in current)
+                            {
+                                if (fresh.TryGetValue(day, out var mine) ? mine.Id == memo.Id && mine.Length < memo.Length
+                                    : File.Exists(Path.Combine(folder, day))) { fresh = fresh.SetItem(day, memo); }
+                            }
+                        }
+                        streams[launch] = fresh;
                     }
                 }
                 return ((chainOnly || !gated || ReadHead(folder, launch) is { Sequence: > 0 }) && (chainOnly || HeadFault(folder, launch) == "none"), legacy);
@@ -771,15 +784,38 @@ public sealed partial class AgentAuditLog
         }
     }
 
+    // #10743: the scan back to the last gated row could parse a whole day of ungated sends under the lock on every gated
+    // append. A stream's newest day remembers its answer up to a length, trusted as the chain memo is: only while the day is
+    // unchanged since it was stamped (same Stamp and length, the same line ending there), this host's own appends carrying
+    // the stamp forward (AdvanceReads); only rows past the remembered length are scanned. The head is no floor: a lost head
+    // write followed by an ungated append leaves a head whose sequence misses a gated row.
+    sealed record GateMark(string Name, string Id, string Changed, long Stamped, long Length, byte[] Tail, long Sequence);
+    static readonly Dictionary<string, GateMark> GateMarks = new(StringComparer.Ordinal);
     long LastGateSequence(string folder, bool launch, string? onlyFile = null)
     {
         var warned = false;
+        var key = Path.GetFullPath(folder) + (launch ? "|launches" : "|agents");
+        GateMark? mark = null;
+        if (onlyFile is null) { lock (GateMarks) { mark = GateMarks.GetValueOrDefault(key); } }
         IEnumerable<string> selected = onlyFile is { } path ? new[] { path } : Files(folder, launch).Reverse();
+        GateMark? newest = null;
+        var result = 0L;
+        var first = onlyFile is null;
         foreach (var file in selected)
         {
             using var stream = File.OpenRead(file);
             var end = stream.Length;
-            while (end > 0)
+            var floor = 0L;
+            if (first && end > 0 && Stamp(stream.SafeFileHandle) is { } stamp)
+            {
+                if (mark is { } m && m.Name == Path.GetFileName(file) && m.Id == stamp.Id && m.Stamped == end && m.Changed == stamp.Changed
+                    && m.Length <= end && LastLine(stream, m.Length).AsSpan().SequenceEqual(m.Tail))
+                { floor = m.Length; result = m.Sequence; }
+                newest = new(Path.GetFileName(file), stamp.Id, stamp.Changed, end, end, LastLine(stream, end), 0);
+            }
+            first = false;
+            var found = 0L;
+            while (end > floor && found == 0)
             {
                 var start = PreviousNewline(stream, end - 1) + 1;
                 var bytes = new byte[checked((int)(end - start))];
@@ -791,15 +827,18 @@ public sealed partial class AgentAuditLog
                     using var doc = JsonDocument.Parse(bytes);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("gate", out var gate)
                         && gate.ValueKind == JsonValueKind.Object && gate.TryGetProperty("sequence", out var sequence)
-                        && sequence.ValueKind == JsonValueKind.Number && sequence.TryGetInt64(out var value) && value > 0) { return value; }
+                        && sequence.ValueKind == JsonValueKind.Number && sequence.TryGetInt64(out var value) && value > 0) { found = value; }
                 }
                 catch (JsonException)
                 {
                     if (!warned) { warned = true; log("gate audit sequence scan skipped a malformed record; evidence remains incomplete"); }
                 }
             }
+            if (found > 0) { result = found; break; }
+            if (floor > 0) { break; }
         }
-        return 0;
+        if (newest is not null) { lock (GateMarks) { if (GateMarks.Count >= 128) { GateMarks.Clear(); } GateMarks[key] = newest with { Sequence = result }; } }
+        return result;
     }
     static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     static bool CompleteObject(byte[] bytes)
@@ -837,7 +876,7 @@ public sealed partial class AgentAuditLog
     // change time. Linux: device and inode, then mtime and ctime. ext4 hands a freed inode straight to the next new file, so a
     // day deleted and written again keeps its number (#10743, found on Linux CI); ctime, which no caller can set back, still
     // tells them apart, and so does Windows' change time, which an edit moves even when the write time is restored.
-    static (string Id, string Changed)? Stamp(SafeFileHandle handle)
+    internal static (string Id, string Changed)? Stamp(SafeFileHandle handle)
     {
         try
         {
@@ -889,6 +928,26 @@ public sealed partial class AgentAuditLog
         return Stamp(handle);
     }
 
+    // As Advance, for the other memos the exact-match rule governs: the gate sequence mark and the projection's parsed prefix.
+    // Each moves to the file as written only if it still described the file just before this host's own write.
+    static void AdvanceReads(string folder, bool launch, string file, (string Id, string Changed)? before, long length)
+    {
+        if (before is not { } was) { return; }
+        var after = StampOf(file) is { } now && now.Id == was.Id ? now : ((string Id, string Changed)?)null;
+        var written = new FileInfo(file).Length;
+        var key = Path.GetFullPath(folder) + (launch ? "|launches" : "|agents");
+        lock (GateMarks)
+        {
+            if (GateMarks.TryGetValue(key, out var mark) && mark.Name == Path.GetFileName(file))
+            {
+                if (after is { } a && mark.Id == was.Id && mark.Changed == was.Changed && mark.Stamped == length)
+                { GateMarks[key] = mark with { Changed = a.Changed, Stamped = written }; }
+                else { GateMarks.Remove(key); }
+            }
+        }
+        AuditCommands.Advance(folder, Path.GetFileName(file), was, length, after, written);
+    }
+
     // Under the append lock, after this host appended to file: a memo that still matched the file just before the write now
     // describes the file as written, so the rows past its boundary are parsed next time and nothing before it is. A memo that
     // no longer matched stays as it was, and never matches again. What another writer changes between the write and the stamp
@@ -910,7 +969,7 @@ public sealed partial class AgentAuditLog
     }
 
     // The SHA-256 of the line that ends at end (its LF included), for a chain memo's boundary.
-    static byte[] LastLine(Stream stream, long end)
+    internal static byte[] LastLine(Stream stream, long end)
     {
         var start = PreviousNewline(stream, end - 1) + 1;
         stream.Position = start;

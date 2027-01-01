@@ -109,7 +109,7 @@ public sealed partial class AuditStorageBoundTests : IDisposable
     }
 
     [Theory]
-    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup")]
+    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup"), InlineData("fleet.find")]
     public void Routine_rows_compact_under_pressure_without_expiring_an_unresolved_run(string action)
     {
         var writer = Writer(16000);
@@ -175,6 +175,125 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         clock.Advance(TimeSpan.FromDays(31));
         Assert.False(Writer(budget).Append(Optional()));
         Assert.Equal(3, GateAuditProjection.Load(Profile).Rows.Count(r => r.Action == "future.required-evidence"));
+    }
+
+    // #10743: a compaction that freed nothing re-verified and re-parsed the whole history on every later (refused) append.
+    [Fact]
+    public void A_compaction_that_frees_nothing_is_not_tried_again_until_something_changes()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(8000);
+        while (writer.Append(push)) { }
+        var rows = File.ReadLines(Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"))).Count();
+        AgentAuditLog.ChainRowsRead = 0;
+        Assert.False(writer.Append(push));
+        Assert.False(writer.Append(Optional()));
+        Assert.InRange(AgentAuditLog.ChainRowsRead, 0, 6);
+        Assert.True(rows > 20, $"{rows} rows");
+        // The next day may retire, so it is tried again.
+        clock.Advance(TimeSpan.FromDays(1));
+        AgentAuditLog.ChainRowsRead = 0;
+        writer.Append(push);
+        Assert.True(AgentAuditLog.ChainRowsRead >= rows, $"{AgentAuditLog.ChainRowsRead} of {rows} rows");
+    }
+
+    // #10754 review: a valid same-size rewrite (here push rows becoming optional send rows, the chain and head updated) is a
+    // change, so a compaction found futile before it is tried again.
+    [Fact]
+    public void A_same_size_rewrite_makes_a_futile_compaction_worth_trying_again()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(8000);
+        while (writer.Append(push)) { }
+        Assert.False(writer.Append(push));
+        var file = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        static string Sha(string line) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(line)));
+        var lines = File.ReadAllLines(file);
+        var rewritten = lines.ToArray();
+        for (var i = 1; i < lines.Length; i++)
+        {
+            rewritten[i] = lines[i].Replace("\"action\":\"push\"", "\"action\":\"send\"", StringComparison.Ordinal)
+                .Replace(Sha(lines[i - 1]), Sha(rewritten[i - 1]), StringComparison.Ordinal);
+        }
+        var size = new FileInfo(file).Length;
+        File.WriteAllText(file, string.Join("\n", rewritten) + "\n");
+        Assert.Equal(size, new FileInfo(file).Length);
+        var headFile = Path.Combine(Audit, "agents.head");
+        var head = JsonNode.Parse(File.ReadAllText(headFile))!;
+        head["tailSha256"] = Sha(rewritten[^1]);
+        File.WriteAllText(headFile, head.ToJsonString());
+        Assert.True(writer.Verify().Intact);
+        Assert.True(writer.Append(push), string.Join("\n", messages));
+    }
+
+    // #10743: a compaction frees room down to a quarter below the cap, so the next appends do not compact again.
+    [Fact]
+    public void A_compaction_retires_days_down_to_its_low_water_mark()
+    {
+        const long budget = 20000;
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(budget);
+        for (var day = 0; day < 6; day++)
+        {
+            for (var i = 0; i < 8; i++) { Assert.True(writer.Append(push)); }
+            clock.Advance(TimeSpan.FromDays(1));
+        }
+        string Checkpoint() => Directory.GetFiles(Audit, "agents-*.jsonl").SelectMany(File.ReadLines).SingleOrDefault(l => l.Contains("\"audit.checkpoint\"", StringComparison.Ordinal)) ?? "";
+        while (Checkpoint().Length == 0) { Assert.True(writer.Append(Optional()), string.Join("\n", messages)); }
+        Assert.InRange(Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length), 1, budget * 3 / 4);
+        var compacted = Checkpoint();
+        Assert.True(writer.Append(Optional()));
+        Assert.Equal(compacted, Checkpoint());
+        Assert.True(writer.Verify().Intact);
+    }
+
+    // A day no one else may read for a while: a sharing violation on Windows, no permission elsewhere.
+    static IDisposable Unreadable(string file)
+    {
+        if (OperatingSystem.IsWindows()) { return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None); }
+        var mode = File.GetUnixFileMode(file);
+        File.SetUnixFileMode(file, UnixFileMode.None);
+        return new Restore(() => { if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(file, mode); } });
+    }
+    sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
+
+    // #10754 review: a compaction that stopped because its verify could not read a day is not "nothing to free".
+    [Fact]
+    public void A_compaction_stopped_by_a_transient_fault_is_tried_again_by_the_next_append()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(64000);
+        for (var day = 0; day < 3; day++)
+        {
+            Assert.True(writer.Append(push));
+            for (var i = 0; i < 4; i++) { Assert.True(writer.Append(Optional())); }
+            clock.Advance(TimeSpan.FromDays(1));
+        }
+        var days = Directory.GetFiles(Audit, "agents-*.jsonl").Order(StringComparer.Ordinal).ToArray();
+        // A small row that fits first, so this writer's reservations are read before a day becomes unreadable.
+        writer = Writer(days.Sum(f => new FileInfo(f).Length) + 700);
+        Assert.True(writer.Append(Lookup), string.Join("\n", messages));
+        using (Unreadable(days[1])) { Assert.False(writer.Append(Optional())); }
+        Assert.True(writer.Append(Optional()), string.Join("\n", messages));
+        Assert.True(writer.Verify().Intact);
+    }
+
+    // #10754 review: a head write lost after a gated row, then an ungated append that advances the head's length but not
+    // its sequence, must not let the next gated append reuse that row's sequence.
+    [Fact]
+    public void A_lost_head_write_then_an_ungated_append_never_reuses_a_gate_sequence()
+    {
+        var writer = Writer(64000);
+        Assert.True(writer.Append(Intent()));
+        var head = Path.Combine(Audit, "agents.head");
+        var before = File.ReadAllBytes(head);
+        Assert.True(writer.Append(Intent()));
+        File.WriteAllBytes(head, before);
+        Assert.True(writer.Append(Lookup), string.Join("\n", messages));
+        Assert.True(writer.Append(Intent()), string.Join("\n", messages));
+        var sequences = GateAuditProjection.Load(Profile).Rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).ToArray();
+        Assert.Equal(3, sequences.Length);
+        Assert.Equal(sequences.Length, sequences.Distinct().Count());
     }
 
     [Theory]
