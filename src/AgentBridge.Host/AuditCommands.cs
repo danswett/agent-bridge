@@ -133,12 +133,13 @@ public static class AuditCommands
                 if (PrefixOrder.Count >= 64) { Prefixes.Remove(PrefixOrder[0]); PrefixOrder.RemoveAt(0); }
                 PrefixOrder.Add(key);
                 // The snapshot may be older than a prefix this host's append advanced after it was taken: that longer prefix of
-                // the same file stays, and so does one for a day the snapshot did not see (Copilot on #10750).
+                // the same file stays, and so does one for a day the snapshot did not see (Copilot on #10750, #10754).
                 if (Prefixes.TryGetValue(key, out var current))
                 {
                     foreach (var (day, prefix) in current)
                     {
-                        if (kept.TryGetValue(day, out var mine) ? mine.Id == prefix.Id && mine.Stamped < prefix.Stamped
+                        if (kept.TryGetValue(day, out var mine) ? mine.Id == prefix.Id && (mine.Stamped < prefix.Stamped
+                                || mine.Stamped == prefix.Stamped && mine.Changed == prefix.Changed && mine.Length < prefix.Length)
                             : !seen.Exists(day) && File.Exists(Path.Combine(folder, day))) { kept[day] = prefix; }
                     }
                 }
@@ -207,12 +208,17 @@ public static class AuditCommands
             stream.Position = 0;
             // An LF byte is a line end only in UTF-8: a UTF-16 or UTF-32 byte-order mark keeps the whole-file read.
             if (length == 0 || stream.ReadByte() is 0x00 or 0xFE or 0xFF) { return null; }
-            // Without an identity and change time nothing can be trusted later: read whole, as a cold read does.
-            if ((handle is null ? null : AgentAuditLog.Stamp(handle)) is not { } stamp) { return null; }
+            // Without an identity and change time nothing can be trusted later: read whole, as a cold read does. The stamp is the
+            // live file's, taken with its live length (twice, so an append in between is never paired with the wrong length): a
+            // prefix advanced by an append made after this snapshot was taken is still this file's, unchanged since, and the
+            // snapshot's bytes are a prefix of it (#10754 review).
+            if (handle is null || AgentAuditLog.Stamp(handle) is not { } stamp) { return null; }
+            var live = RandomAccess.GetLength(handle);
+            if (AgentAuditLog.Stamp(handle) != stamp || live < length) { return null; }
             var (id, changed) = stamp;
             var lines = ImmutableArray.CreateBuilder<Parsed>();
             var (from, number) = (0L, 0);
-            if (held is not null && held.Id == id && held.Stamped == length && held.Changed == changed && held.Length <= length
+            if (held is not null && held.Id == id && held.Stamped == live && held.Changed == changed && held.Length <= length
                 && AgentAuditLog.LastLine(stream, held.Length).AsSpan().SequenceEqual(held.Tail))
             {
                 if (held.Length == length) { return held; }
@@ -231,7 +237,7 @@ public static class AuditCommands
                     if (line.Row is not null || line.Error is not null) { lines.Add(line); }
                 }
             }
-            return new(length, AgentAuditLog.LastLine(stream, length), id, changed, length, lines.ToImmutable(), number);
+            return new(length, AgentAuditLog.LastLine(stream, length), id, changed, live, lines.ToImmutable(), number);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException) { return null; }
     }

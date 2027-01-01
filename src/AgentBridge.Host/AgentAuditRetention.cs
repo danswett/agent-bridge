@@ -149,17 +149,34 @@ public sealed partial class AgentAuditLog
 
     // #10743: a compaction that freed nothing (no optional rows, nothing retirable, a chain it cannot vouch for) ran again,
     // with its whole-history verify and parse under the audit lock, on every later append that was then refused for quota.
-    // Only a compaction that verified the history and then found nothing to free is remembered: its answer is kept while the
-    // streams' files, lengths and heads, the payload (archived and retired copies included), the day and the grant hold are
-    // unchanged, and an append needing at least as much room cannot fare better. A compaction that stopped before that
+    // Only a compaction that verified the history and then found nothing to free is remembered: its answer is kept while every
+    // payload file and both heads are unchanged (FutileKey), the day and the grant hold too, and an append needing at least as
+    // much room cannot fare better. A compaction that stopped before that
     // decision (no key, a fault, a check that could not read the files) is never remembered, so the next append tries again.
     (string Stamp, DateTime Day, bool Grant, long Required)? futile;
     void CompactUnlessFutile(string folder, DateTimeOffset now, long required, bool grant)
     {
-        var stamp = ReservationStamp(folder) + "|" + PayloadBytes(folder, false);
-        if (futile is { } f && f.Stamp == stamp && f.Day == now.UtcDateTime.Date && (grant || !f.Grant) && required >= f.Required) { return; }
+        var stamp = FutileKey(folder);
+        if (stamp is not null && futile is { } f && f.Stamp == stamp && f.Day == now.UtcDateTime.Date && (grant || !f.Grant) && required >= f.Required) { return; }
         futile = null;
-        if (Compact(folder, now, required, grant)) { futile = (stamp, now.UtcDateTime.Date, grant, required); }
+        if (Compact(folder, now, required, grant) && stamp is not null) { futile = (stamp, now.UtcDateTime.Date, grant, required); }
+    }
+
+    // Both heads in full and every payload file's identity, change time and length (archived and retired copies too), so a
+    // same-size rewrite is a change (#10754 review); null, and nothing remembered, when any stamp cannot be read.
+    static string? FutileKey(string folder)
+    {
+        var key = new StringBuilder();
+        foreach (var launch in Streams) { key.Append(File.Exists(HeadFile(folder, launch)) ? File.ReadAllText(HeadFile(folder, launch)) : "-").Append('|'); }
+        foreach (var file in Directory.EnumerateFiles(folder, "*.jsonl", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+        {
+            (string Id, string Changed)? stamp;
+            try { stamp = StampOf(file); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+            if (stamp is not { } s) { return null; }
+            key.Append(Path.GetRelativePath(folder, file)).Append('=').Append(s.Id).Append(':').Append(s.Changed).Append(':').Append(new FileInfo(file).Length).Append('|');
+        }
+        return key.ToString();
     }
 
     // True only when it read and verified the whole history and found nothing it may free.

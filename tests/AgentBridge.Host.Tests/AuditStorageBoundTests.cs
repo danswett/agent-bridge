@@ -197,6 +197,35 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         Assert.True(AgentAuditLog.ChainRowsRead >= rows, $"{AgentAuditLog.ChainRowsRead} of {rows} rows");
     }
 
+    // #10754 review: a valid same-size rewrite (here push rows becoming optional send rows, the chain and head updated) is a
+    // change, so a compaction found futile before it is tried again.
+    [Fact]
+    public void A_same_size_rewrite_makes_a_futile_compaction_worth_trying_again()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(8000);
+        while (writer.Append(push)) { }
+        Assert.False(writer.Append(push));
+        var file = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        static string Sha(string line) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(line)));
+        var lines = File.ReadAllLines(file);
+        var rewritten = lines.ToArray();
+        for (var i = 1; i < lines.Length; i++)
+        {
+            rewritten[i] = lines[i].Replace("\"action\":\"push\"", "\"action\":\"send\"", StringComparison.Ordinal)
+                .Replace(Sha(lines[i - 1]), Sha(rewritten[i - 1]), StringComparison.Ordinal);
+        }
+        var size = new FileInfo(file).Length;
+        File.WriteAllText(file, string.Join("\n", rewritten) + "\n");
+        Assert.Equal(size, new FileInfo(file).Length);
+        var headFile = Path.Combine(Audit, "agents.head");
+        var head = JsonNode.Parse(File.ReadAllText(headFile))!;
+        head["tailSha256"] = Sha(rewritten[^1]);
+        File.WriteAllText(headFile, head.ToJsonString());
+        Assert.True(writer.Verify().Intact);
+        Assert.True(writer.Append(push), string.Join("\n", messages));
+    }
+
     // #10743: a compaction frees room down to a quarter below the cap, so the next appends do not compact again.
     [Fact]
     public void A_compaction_retires_days_down_to_its_low_water_mark()

@@ -349,6 +349,55 @@ public sealed class AuditIncrementalReadTests(ITestOutputHelper output) : IDispo
         Assert.Equal(Cold().Rows.Length, rows.Count);
     }
 
+    // #10754 review: an append between a read's snapshot and its parse must not make the warm read parse the whole day.
+    [Fact]
+    public void A_read_whose_snapshot_is_behind_an_append_parses_only_the_new_rows()
+    {
+        Seed(Audit, today.AddDays(1), days: 2, pairsPerDay: 4, padPerDay: 400);
+        Delivery.Staging.PrivateFolder.Ensure(Audit);
+        var audit = new AgentAuditLog(Profile, log: output.WriteLine);
+        AgentAuditEntry Reply() => new("local", Guid.NewGuid().ToString(), Principal, [], "agent.reply", "target", "delivered");
+        Assert.True(audit.Append(Reply()));
+        Assert.True(GateAuditProjection.Load(Profile).Complete);
+        Assert.True(audit.Append(Reply()));
+        using (var snapshot = AuditSnapshot.Capture(Audit, shared: true))
+        {
+            Assert.True(audit.Append(Reply()));
+            AuditCommands.LinesParsed = 0;
+            Assert.Equal(0, AuditCommands.Read(["audit", "--profile", "selected"], root, TextWriter.Null, TextWriter.Null, _ => { }, snapshot: snapshot));
+            Assert.InRange(AuditCommands.LinesParsed, 1, 2);
+        }
+        AuditCommands.LinesParsed = 0;
+        var (rows, complete) = GateAuditProjection.Load(Profile);
+        Assert.InRange(AuditCommands.LinesParsed, 1, 2);
+        Assert.True(complete);
+        Assert.Equal(Cold().Rows.Length, rows.Count);
+    }
+
+    // #10754 review: an append made while a read is still handing out rows must not be undone by that read's publish.
+    [Fact]
+    public void An_append_while_a_read_hands_out_rows_is_not_undone_when_it_finishes()
+    {
+        Seed(Audit, today.AddDays(1), days: 2, pairsPerDay: 4, padPerDay: 400);
+        Delivery.Staging.PrivateFolder.Ensure(Audit);
+        var audit = new AgentAuditLog(Profile, log: output.WriteLine);
+        AgentAuditEntry Reply() => new("local", Guid.NewGuid().ToString(), Principal, [], "agent.reply", "target", "delivered");
+        Assert.True(audit.Append(Reply()));
+        Assert.True(GateAuditProjection.Load(Profile).Complete);
+        Assert.True(audit.Append(Reply()));
+        var appended = false;
+        // On a row of the day the appends extend, so that day was already parsed when the append lands.
+        Assert.Equal(0, AuditCommands.Read(["audit", "--profile", "selected"], root, TextWriter.Null, TextWriter.Null,
+            row => { if (!appended && row.Action == "agent.reply") { appended = true; Assert.True(audit.Append(Reply())); } }));
+        Assert.True(appended);
+        Assert.True(audit.Append(Reply()));
+        AuditCommands.LinesParsed = 0;
+        var (rows, complete) = GateAuditProjection.Load(Profile);
+        Assert.InRange(AuditCommands.LinesParsed, 1, 3);
+        Assert.True(complete);
+        Assert.Equal(Cold().Rows.Length, rows.Count);
+    }
+
     // #10750 review rule: growth alone is never trusted. An edit made beside another writer's append reads as cold.
     [Fact]
     public void A_day_edited_and_grown_by_another_writer_reads_as_cold()
