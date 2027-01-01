@@ -16,6 +16,8 @@ public interface IHeadlessLauncher
     // Whether a registered process is the one this launch's keeper runs: under that keeper in the process tree (no console starter
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
+    // S59: the launch whose keeper named this session and runs this process (Owns), so a record made for it can follow its next resume.
+    Guid? KeeperOf(string session, SessionProcess process) => null;
 
     // Why a new headless launch could not begin now (the switch, the account, the inbox side, the launch store's room), read without starting
     // or persisting anything; null when it could. A defaulted launch goes typed instead (#7634).

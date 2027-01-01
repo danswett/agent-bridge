@@ -890,6 +890,8 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.RecoverHeadless();
     _ = launcher.RetainResumableAsync(TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), stop.Token);
     launcher.SessionStarted += restore.Launched;
+    // S59: a Chief seat follows its session when this host's own launch record of it follows a resume or a reconnected keeper.
+    ChiefSeat.Track(launcher, identity.Folder);
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
     source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
@@ -1332,8 +1334,11 @@ async Task<int> ServeAsync(HostHandover handover)
             UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
-    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log.
-    manage.SeatProcess = service.SeatableProcess;
+    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log; S59: or, for the person's
+    // press only, a live session whose launch record was lost, recorded as it is seated.
+    manage.SeatProcess = service.PersonSeatableProcess;
+    manage.SeatRecord = service.RecordSeat;
+    manage.SeatUnrecorded = service.Unrecorded;
     manage.SeatAudit = row => agentAudit.Append(row);
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
