@@ -491,6 +491,42 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #10386: the runtime starts activity's next turn at a steer it took, so what the turn says after it is the steer's on every page: served
+    // while the turn runs, once it ends, and after a replay. A reply said after it is its own part, though no tool came between.
+    [Fact]
+    public void What_a_turn_says_after_a_steer_is_the_steers()
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder, () => now);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("agent_message_chunk", "a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            now = now.AddSeconds(2);
+            kept.Apply(Update("agent_message_chunk", "b"), "sess_1");
+            kept.Flush();
+            string[] Said() => [.. KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text)))];
+            var running = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(["p:a", "steer:b"], Said());
+            Assert.True(running[1].Running);
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal(["p:a", "steer:b"], Said());
+            Assert.Equal(running.Select(t => t.Id), KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Id));
+            now = now.AddSeconds(2);
+            var resumed = new KeeperTranscript(folder, () => now);
+            resumed.BeginReplay();
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p"), ("agent_message_chunk", "a"), ("agent_message_chunk", "b") }) { resumed.ApplyReplay(Update(kind, text)); }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            Assert.Equal(["p:a", "steer:b"], Said());
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A cut prompt loses no part, so even in a turn over half the byte budget the saved answer must equal the replayed one (#9599 review:
     // a 4097-char prompt of U+0080 and nothing else).
     [Fact]

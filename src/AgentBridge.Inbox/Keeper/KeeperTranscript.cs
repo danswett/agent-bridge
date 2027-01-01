@@ -25,6 +25,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         public readonly List<HistoryPart> Parts = [];
         public bool PromptCut; public int Dropped, Added;
         public readonly List<Building> Steers = []; // steering admitted into this turn, kept after it at its end
+        public bool Steered; // a steer came since the last text part, so the next is a part of its own (#10386)
     }
     readonly Func<DateTimeOffset> clock = clock ?? (() => DateTimeOffset.UtcNow);
     readonly Lock writes = new();
@@ -65,7 +66,9 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         Own(session);
         shown = clock();
         // The snapshot keeps the newest Kept turns too, running one included, so a page never serves one outside them (#8316 review).
-        List<HistoryTurn> turns = [.. kept, Finish(running, first + kept.Count) with { Running = true }];
+        // Its steering follows it, as End keeps it, so a page reads what was said after a steer as the steer's while it runs (#10386).
+        List<HistoryTurn> turns = [.. kept, Finish(running, first + kept.Count) with { Running = true },
+            .. running.Steers.Select((steer, i) => Finish(steer, first + kept.Count + 1 + i))];
         var skip = Math.Max(0, turns.Count - HistoryLimits.Kept);
         pending = new(session, turns[skip..], limited || skip > 0, first + skip);
     }
@@ -78,6 +81,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (running is not null)
         {
             running.Steers.Add(steer);
+            running.Steered = true;
             if (running.Steers.Count > HistoryLimits.TextsPerTurn) { running.Steers.RemoveAt(0); }
             return;
         }
@@ -157,8 +161,11 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             // (a crash before its turn was written) is unknown, so it is never shown as the person's words.
             var prompt = turn.Prompt is not { } words ? null
                 : same?.Prompt is { } saved ? words with { From = saved.From, Label = saved.Label } : words with { From = UserMessageFrom.Other };
-            // A matching turn keeps its id: Finish hashed its prompt before the byte budget could shorten it (#8316 review).
-            merged.Add(turn with { Id = same?.Id ?? IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt });
+            // A matching turn keeps its id: Finish hashed its prompt before the byte budget could shorten it (#8316 review). It keeps its parts'
+            // times too (a whole one its parts), so a page still reads what it said after a steer as the steer's (#10386).
+            var parts = same is null ? turn.Parts : same is { Running: not true, Truncated: not true, PartsMore: null or 0 } ? same.Parts
+                : [.. turn.Parts.Select(p => same.Parts.FirstOrDefault(q => q.Id == p.Id) is { } q ? p with { At = q.At } : p)];
+            merged.Add(turn with { Id = same?.Id ?? IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt, Parts = parts });
         }
         for (; at < kept.Count && Steer(kept[at]); at++) { merged.Add(kept[at]); }
         var over = Math.Max(0, merged.Count - HistoryLimits.Kept);
@@ -301,7 +308,9 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     // at most twice that and each chunk copies a bounded string.
     void Append(Building turn, HistoryPartKind kind, string text)
     {
-        if (turn.Parts.Count > 0 && turn.Parts[^1] is { } last && last.Kind == kind)
+        var steered = turn.Steered;
+        turn.Steered = false;
+        if (!steered && turn.Parts.Count > 0 && turn.Parts[^1] is { } last && last.Kind == kind)
         {
             var max = kind == HistoryPartKind.Response ? HistoryLimits.Response : HistoryLimits.Reasoning;
             var whole = last.Text + text;
@@ -383,7 +392,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     public static HistoryResult Read(string folder, string session, string? before, int limit)
     {
         if (!Named(session)) { return HistoryResult.Gone; }
-        if (Load(folder, session, out var failed) is not { Turns: { } all } file) { return failed ?? HistoryResult.NotAvailable("keeper transcript unreadable"); }
+        if (Load(folder, session, out var failed) is not { Turns: { } saved } file) { return failed ?? HistoryResult.NotAvailable("keeper transcript unreadable"); }
+        var all = Split(saved);
         var end = before is null ? all.Count : all.FindIndex(t => t.Id == before);
         if (end < 0) { return HistoryResult.StaleCursor; }
         var newestFirst = all.Take(end).Reverse().Take(Math.Clamp(limit, 1, HistoryLimits.MaxTurns)).ToList();
@@ -392,6 +402,33 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         bool? partial = page.Any(t => t.Truncated == true || t.Unreadable == true) ? true : null;
         return end - page.Count > 0 ? new() { Turns = page, Before = page[0].Id, Partial = partial }
             : new() { Turns = page, Start = new() { At = all.FirstOrDefault()?.At, Limited = file.Limited ? true : null }, Partial = partial };
+    }
+    // The runtime takes a steer into the running turn, but activity starts its next turn there (a user.message, CopilotParser), so what the
+    // turn said after the steer's admission is the steer's turn's: otherwise a client draws that reply twice, once above the steer in the turn
+    // it went into and once under it as activity's (#10386). Split when read, so the saved turn still matches its replay. Several steers in
+    // one turn each take what followed them. A turn with no steer after it is unchanged.
+    static List<HistoryTurn> Split(List<HistoryTurn> saved)
+    {
+        var turns = saved.ToList();
+        for (var i = 0; i < turns.Count; i++)
+        {
+            var end = i + 1;
+            while (end < turns.Count && Steer(turns[end]) && turns[end].Running != true) { end++; }
+            for (var s = end - 1; s > i; s--)
+            {
+                var (source, steer) = (turns[i], turns[s]);
+                var moved = source.Parts.Where(p => p.At > steer.At).ToList();
+                if (moved.Count == 0) { continue; }
+                turns[i] = source with { Parts = [.. source.Parts.Where(p => p.At <= steer.At)] };
+                turns[s] = steer with
+                {
+                    Parts = moved, Running = source.Running,
+                    Truncated = steer.Truncated == true || moved.Any(p => p.Truncated == true) ? true : null,
+                };
+            }
+            i = end - 1;
+        }
+        return turns;
     }
     static TranscriptFile? Load(string folder, string session, out HistoryResult? failed)
     {

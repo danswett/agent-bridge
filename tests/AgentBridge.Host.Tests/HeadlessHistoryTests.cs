@@ -181,6 +181,32 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(["r1", "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
     }
 
+    // #10386: a steer (an inbox delivery) the runtime took mid-turn starts activity's next turn, so the page names the keeper's steer turn
+    // as activity's, holding what was said after it: the reply is drawn once, under the steer, not also above it in the turn it went into.
+    [Fact]
+    public void A_steer_taken_mid_turn_is_the_live_turn_and_holds_its_reply()
+    {
+        var folder = Path.Combine(AppContext.BaseDirectory, "transcripts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            JsonElement Chunk(string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text } });
+            var kept = new AgentBridge.Inbox.Keeper.KeeperTranscript(folder, () => now);
+            kept.Begin(TurnKind.User, "own");
+            kept.Apply(Chunk("before"));
+            kept.Steered("sess_1", "From: S59\n\nsteer", UserMessageFrom.Agent);
+            now = now.AddSeconds(2);
+            kept.Apply(Chunk("after"), "sess_1");
+            kept.Flush();
+            var activity = new Activity { Turn = "t2", UserMessage = "From: S59\n\nsteer", ResponseTurn = "t2", ResponseId = "e1", ReplyIds = ["e1"], Response = "after" };
+            var page = SessionService.Live(AgentBridge.Inbox.Keeper.KeeperTranscript.Read(folder, "sess_1", null, 20), activity).Turns!;
+            Assert.Equal([null, "t2"], page.Select(t => t.LiveId));
+            Assert.Equal<string?>(["before"], page[0].Parts.Select(p => p.Text));
+            Assert.Equal([("e1", "after")], page[1].Parts.Select(p => (p.Id, p.Text)));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     static HistoryTurn Said(string id, string prompt, params string[] replies) => new()
     {
         Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = prompt },
