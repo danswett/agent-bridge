@@ -94,6 +94,8 @@ public sealed class ManageService
     // #10503 S2: a Make Chief press seats the session's launch-recorded incarnation (SessionService.SeatableProcess), after its durable
     // audit row (the agent audit log); without either, this host seats no one.
     internal Func<string, AgentBridge.Host.Core.SessionProcess?>? SeatProcess { get; set; }
+    // S59: records the incarnation a press seats when no launch record names it (SessionService.RecordSeat); none records nothing.
+    internal Func<string, AgentBridge.Host.Core.SessionProcess, bool>? SeatRecord { get; set; }
     internal Func<AgentAuditEntry, bool>? SeatAudit { get; set; }
     // The same, perhaps a moment old, for what hello offers only.
     public Func<string?>? OfferedReadOnly { get; init; }
@@ -384,7 +386,7 @@ public sealed class ManageService
             if (!Enabled()) { return Refused(v, "agents", ManageReason.Disabled, "managing this machine from other devices was turned off here (permissions.remoteManage); nothing was changed"); }
             if (ReadOnly() is { } nowReadOnly) { return Refused(v, "agents", ManageReason.ReadOnly, $"this machine became read-only for other devices: {nowReadOnly}; nothing was changed"); }
             var access = SeatProcess is { } seatProcess && SeatAudit is { } seatAudit
-                ? new ManageAgents.SeatAccess(seatProcess, (target, outcome) => seatAudit(new("local", v.Request, v.By, [], "manage.chief.seat", target, outcome)))
+                ? new ManageAgents.SeatAccess(seatProcess, (target, outcome) => seatAudit(new("local", v.Request, v.By, [], "manage.chief.seat", target, outcome)), SeatRecord)
                 : null;
             var (outcome, reason, detail) = ManageAgents.Apply(folder, change, access);
             Entry entry;

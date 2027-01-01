@@ -88,7 +88,7 @@ internal static class ManageAgents
 
     // #10503 S2: what a Make Chief press needs from the host: the launch-recorded incarnation it seats, and its durable audit row (target,
     // outcome), written before the seat is (Q39); false when that row could not be written.
-    internal sealed record SeatAccess(Func<string, SessionProcess?> Process, Func<string, string, bool> Audit);
+    internal sealed record SeatAccess(Func<string, SessionProcess?> Process, Func<string, string, bool> Audit, Func<string, SessionProcess, bool>? Record = null);
 
     public static (ManageOutcome Outcome, string? Reason, string Detail) Apply(string folder, AgentsChange change) => Apply(folder, change, null);
 
@@ -147,7 +147,7 @@ internal static class ManageAgents
                 if (change.ChiefSession is not null && !seatReadable)
                 { return (ManageOutcome.Refused, ManageReason.Unavailable, "the Chief seat here is unreadable; clear it (chiefSession null) first; nothing was changed"); }
                 if (change.ChiefSession is not null && process is not { Id: > 0, StartedAt: not null })
-                { return (ManageOutcome.Refused, ManageReason.InvalidValue, "that session is not running here as a session this host launched; nothing was changed"); }
+                { return (ManageOutcome.Refused, ManageReason.InvalidValue, "that session is not running here as a session that can be the Chief (a one-shot, a non-lead role, or outside an approved workspace); nothing was changed"); }
                 if (!access.Audit(change.ChiefSession ?? "clear", "attempted"))
                 { return (ManageOutcome.Refused, ManageReason.Unavailable, "the Chief seat's audit could not be written; nothing was changed"); }
             }
@@ -181,8 +181,10 @@ internal static class ManageAgents
         bool done;
         try
         {
+            // S59: a person's seat of a session whose launch record was lost records that incarnation first (SessionService.RecordSeat).
             done = change.ChiefSession is null ? ChiefSeat.Clear(folder) || true
-                : ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person", process!.Id, process.StartedAt!.Value));
+                : access.Record?.Invoke(change.ChiefSession, process!) != false
+                    && ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person", process!.Id, process.StartedAt!.Value));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { done = false; }
         access.Audit(change.ChiefSession ?? "clear", done ? "done" : "failed");
