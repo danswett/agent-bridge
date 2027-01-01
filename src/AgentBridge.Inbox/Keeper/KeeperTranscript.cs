@@ -185,7 +185,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             // A matching turn keeps its id: Finish hashed its prompt before the byte budget could shorten it (#8316 review). One a steer went
             // into keeps its saved parts, whose ids say where the steer came (#10768 review).
             var steered = same is not null && marks.Values.Any(m => m.Source == same.Id);
-            merged.Add((steered ? Extended(same!, turn) : turn) with
+            merged.Add((steered ? Extended(same!, turn, [.. marks.Values.Where(m => m.Source == same!.Id).SelectMany(m => m.Before)]) : turn) with
             {
                 Id = same?.Id ?? IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt,
             });
@@ -250,22 +250,39 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         foreach (var id in replay) { if (at < saved.Length && saved[at] == id) { at++; } }
         return at == saved.Length;
     }
-    // A turn a steer went into, as saved, with only what its replay holds past that: every tool call, updated, and the words it adds after
-    // the saved ones. All of that came after the save, so after each steer saved with it; a new part's id is none a steer's mark names.
-    static HistoryTurn Extended(HistoryTurn saved, HistoryTurn replay)
+    // A turn a steer went into, as saved, with only what its replay holds past that: every tool call and its plan, updated, and the words it
+    // adds after the saved ones. All of that came after the save, so after each steer saved with it; a new part takes an id no part and no
+    // steer's mark (before) holds. Words that go on from a reply begun after every steer, with nothing new between, are that reply.
+    static HistoryTurn Extended(HistoryTurn saved, HistoryTurn replay, HashSet<string> before)
     {
-        var parts = saved.Parts.Select(p => p.Tool is { } t && replay.Parts.FirstOrDefault(q => q.Tool?.Id == t.Id) is { } q ? q with { Id = p.Id, At = p.At } : p).ToList();
-        parts.AddRange(replay.Parts.Where(q => q.Tool is { } t && !saved.Parts.Any(p => p.Tool?.Id == t.Id) && !parts.Any(p => p.Id == q.Id)));
-        var dropped = saved.PartsMore ?? 0;
+        var plan = replay.Parts.LastOrDefault(q => q.Plan is not null);
+        var parts = saved.Parts.Select(p => p.Tool is { } t && replay.Parts.FirstOrDefault(q => q.Tool?.Id == t.Id) is { } q ? q with { Id = p.Id, At = p.At }
+            : p.Plan is not null && plan is not null ? plan with { Id = p.Id, At = p.At } : p).ToList();
+        string Free(string id)
+        {
+            var free = id;
+            for (var i = 1; parts.Any(p => p.Id == free) || before.Contains(free); i++) { free = $"{id}~{i}"; }
+            return free;
+        }
+        foreach (var q in replay.Parts.Where(q => q.Tool is { } t ? !saved.Parts.Any(p => p.Tool?.Id == t.Id) : q == plan && !saved.Parts.Any(p => p.Plan is not null)))
+        {
+            parts.Add(q with { Id = Free(q.Id) });
+        }
+        var (dropped, added) = (saved.PartsMore ?? 0, parts.Count > saved.Parts.Count);
         foreach (var (kind, max) in new[] { (HistoryPartKind.Response, HistoryLimits.Response), (HistoryPartKind.Reasoning, HistoryLimits.Reasoning) })
         {
             string Of(HistoryTurn t) => string.Concat(t.Parts.Where(p => p.Kind == kind).Select(p => p.Text));
             var (had, has) = (Of(saved), Of(replay));
             if (has.Length <= had.Length || !has.StartsWith(had, StringComparison.Ordinal)) { continue; }
+            if (!added && parts.Count > 0 && parts[^1] is { } last && last.Kind == kind && !before.Contains(last.Id))
+            {
+                var (whole, over) = Limits.KeepEnd(last.Text + has[had.Length..], max);
+                parts[^1] = last with { Text = whole, Truncated = over || last.Truncated == true ? true : null };
+                continue;
+            }
             var (text, cut) = Limits.KeepEnd(has[had.Length..], max);
-            var id = "replay";
-            for (var i = 1; parts.Any(p => p.Id == id); i++) { id = $"replay~{i}"; }
-            parts.Add(new() { Id = id, Kind = kind, At = replay.Parts.Last(p => p.Kind == kind).At, Text = text, Truncated = cut ? true : null });
+            parts.Add(new() { Id = Free("replay"), Kind = kind, At = replay.Parts.Last(p => p.Kind == kind).At, Text = text, Truncated = cut ? true : null });
+            added = true;
             if (parts.Count(p => p.Kind == kind) > HistoryLimits.TextsPerTurn) { parts.RemoveAt(parts.FindIndex(p => p.Kind == kind)); dropped++; }
         }
         var truncated = saved.Truncated == true || dropped > 0 || parts.Any(p => p.Truncated == true);
@@ -467,11 +484,12 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 var moved = source.Parts.Where(p => !mark.Before.Contains(p.Id)).ToList();
                 if (moved.Count == 0) { continue; }
                 turns[i] = source with { Parts = [.. source.Parts.Where(p => mark.Before.Contains(p.Id))] };
-                turns[s] = steer with
+                // What its turn lost may have been the steer's, so it says so too; and it fits with its own prompt (#10768 review).
+                turns[s] = HistoryBudget.Fit(steer with
                 {
-                    Parts = moved, Running = source.Running,
-                    Truncated = steer.Truncated == true || moved.Any(p => p.Truncated == true) ? true : null,
-                };
+                    Parts = moved, Running = source.Running, PartsMore = source.PartsMore,
+                    Truncated = steer.Truncated == true || source.Truncated == true || moved.Any(p => p.Truncated == true) ? true : null,
+                });
             }
             i = end - 1;
         }
