@@ -1,11 +1,14 @@
 using System.Text.Json;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
 // #10503 S2 (owner ruling A): the host-local Chief seat. While it names the role agents.chiefRole names, its session is the one Chief,
 // over any person-launched one, as the launch-recorded incarnation (Pid, Started) it was given: a resume is a new incarnation, and not the
-// Chief until it is seated again. Only a person's signed Make Chief press seats it; only its holder's launch of a successor moves it (handoff).
+// Chief until it is seated again, unless this host itself re-bound its launch record to it (Follow; S59, owner Dec 31, 2026 22:05 PT).
+// Only a person's signed Make Chief press seats it; only its holder's launch of a successor moves it (handoff).
 // It fails closed, like FleetAssignments: an unreadable or malformed seat seats nobody and is never overwritten, so a person clears it.
 internal static class ChiefSeat
 {
@@ -45,6 +48,14 @@ internal static class ChiefSeat
             finally { try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
         }
     }
+
+    // S59: when this host's launch record of the seated session follows it to a new process (its own headless resume, or its keeper
+    // reconnecting), the seat follows too, so the Chief keeps its seat; a seat naming any other incarnation is left as it is.
+    internal static void Track(ISessionLauncher launcher, string folder) => launcher.SessionRebound += (session, was, now) => Follow(folder, session, was, now);
+
+    internal static bool Follow(string folder, string session, SessionProcess was, SessionProcess now) =>
+        Read(folder) is ({ } seat, true) && string.Equals(seat.Session, session, StringComparison.OrdinalIgnoreCase) && was.Is(seat.Pid, seat.Started.UtcTicks)
+            && now is { Id: > 0, StartedAt: { } at } && Write(folder, seat with { Pid = now.Id, Started = at }, still: current => current == seat);
 
     // The person's clear: removes any seat, an unreadable one too. False when there was none.
     internal static bool Clear(string folder)

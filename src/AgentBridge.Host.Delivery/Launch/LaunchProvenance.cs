@@ -385,6 +385,64 @@ internal sealed class LaunchProvenance
         lock (gate) { return act(Recorded(session)); }
     }
 
+    // S59 (owner, Dec 31, 2026 22:05 PT): a session this host launched now runs a new process under the same launch's keeper (its headless
+    // resume after an update, or its keeper reconnecting after a host restart): each record whose keeper owns proves it follows to that process,
+    // so the session stays this host's launch. Returns the processes those records named before; none while any launch of it is unfinished.
+    public IReadOnlyList<SessionProcess> Follow(string session, SessionProcess process, Func<Guid, bool> owns)
+    {
+        KeyValuePair<Guid, Origin>[] stale;
+        lock (gate)
+        {
+            if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return []; }
+            var mine = origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (mine.Any(e => e.Value.Process is null)) { return []; }
+            stale = [.. mine.Where(e => !e.Value.RecoveryPending && !Same(e.Value.Process, process))];
+        }
+        var owned = stale.Where(e => { try { return owns(e.Key); } catch (Exception) { return false; } }).ToArray();
+        if (owned.Length == 0) { return []; }
+        lock (gate)
+        {
+            Check();
+            var moved = new List<SessionProcess>();
+            foreach (var (key, was) in owned)
+            {
+                if (origins.GetValueOrDefault(key) != was) { continue; }
+                origins[key] = was with { Process = process };
+                moved.Add(was.Process!);
+            }
+            if (moved.Count > 0) { Save(); }
+            return moved;
+        }
+    }
+
+    // S59: a person's Make Chief press seats a live session no launch record here names in its current process (lost, pruned or stale):
+    // that incarnation is recorded as a person's, with no role, so the seat's holder check reads it. Refused while any record of the
+    // session is unfinished or says one-shot or a non-lead role; false when a record already names the process.
+    public bool RecordSeated(string session, SessionProcess process)
+    {
+        lock (gate)
+        {
+            Check();
+            Unfinished(session);
+            if (process is not { Id: > 0, StartedAt: not null } || !SeatableHistory(session)) { return false; }
+            if (origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && Same(o.Process, process))) { return false; }
+            origins[Guid.NewGuid()] = new(session, process, LauncherKind: "person");
+            Save();
+            return true;
+        }
+    }
+
+    // Whether no record of this session says one-shot or a non-lead role (a coordinator role reads lead), readable and finished.
+    public bool SeatableHistory(string session)
+    {
+        lock (gate)
+        {
+            if (unavailable) { return false; }
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return mine.All(o => o.Process is not null && Word(o) is null or SessionRoles.Lead);
+        }
+    }
+
     // Route refusal keeps any fleet marker; mixed history never grants fleet authority.
     public bool HasFleetLaunchProvenance(string session)
     {

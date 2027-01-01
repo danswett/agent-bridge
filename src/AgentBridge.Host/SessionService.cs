@@ -194,7 +194,14 @@ public sealed class SessionService
     {
         if (launcher is not { } l) { return false; }
         var incarnation = Incarnation(caller);
-        return incarnation.Is(pid, started.UtcTicks) && Seatable(l, caller.Session, incarnation);
+        // S59: a seat on the incarnation this host's own resume of the session replaced holds as the one its launch record now follows.
+        return (incarnation.Is(pid, started.UtcTicks) || Followed(l, caller.Session, incarnation).Any(p => p.Is(pid, started.UtcTicks)))
+            && Seatable(l, caller.Session, incarnation);
+    }
+    static IReadOnlyList<SessionProcess> Followed(ISessionLauncher l, string session, SessionProcess process)
+    {
+        try { return l.Follow(session, process); }
+        catch (InvalidOperationException) { return []; }
     }
     static bool Seatable(ISessionLauncher l, string session, SessionProcess incarnation)
     {
@@ -207,8 +214,31 @@ public sealed class SessionService
     // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
     internal SessionProcess? SeatableProcess(string session)
     {
-        try { return launcher is { } l && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && Seatable(l, session, process) ? process : null; }
+        try
+        {
+            if (launcher is not { } l || source.ProcessOf(session) is not { Id: > 0, StartedAt: not null } process) { return null; }
+            Followed(l, session, process);
+            return Seatable(l, session, process) ? process : null;
+        }
         catch (InvalidOperationException) { return null; }
+    }
+    // S59 (owner, Dec 31, 2026 22:05 PT: the person pressing Make Chief is the authority): a person's press also seats a live session whose
+    // launch records here do not name its current process (lost, pruned or stale), in a workspace approved here, when no record of it says
+    // one-shot or a non-lead role; RecordSeat then records that incarnation. Never an agent's handoff, which keeps SeatableProcess.
+    internal SessionProcess? PersonSeatableProcess(string session)
+    {
+        if (SeatableProcess(session) is { } launched) { return launched; }
+        try
+        {
+            return launcher is { } l && source.Get(session) is { } live && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process
+                && !l.LaunchedSession(session, process) && l.PersonSeatable(session, live.Cwd) ? process : null;
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return null; }
+    }
+    internal bool RecordSeat(string session, SessionProcess process)
+    {
+        try { return launcher is { } l && (l.LaunchedSession(session, process) || l.RecordSeated(session, process)); }
+        catch (InvalidOperationException) { return false; }
     }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
