@@ -194,8 +194,10 @@ public sealed class SessionService
     {
         if (launcher is not { } l) { return false; }
         var incarnation = Incarnation(caller);
-        // S59: a seat on the incarnation this host's own resume of the session replaced holds as the one its launch record now follows.
-        return (incarnation.Is(pid, started.UtcTicks) || Followed(l, caller.Session, incarnation).Any(p => p.Is(pid, started.UtcTicks)))
+        // S59: a seat on the incarnation this host's own resume of the session replaced holds as the one its launch record now follows,
+        // also when a failed seat write or a stop left the seat behind (SuccessorOf).
+        return (incarnation.Is(pid, started.UtcTicks) || Followed(l, caller.Session, incarnation).Any(p => p.Is(pid, started.UtcTicks))
+                || l.SuccessorOf(caller.Session, new(pid, started)) is { } next && incarnation.Is(next.Id, next.StartedAt?.UtcTicks))
             && Seatable(l, caller.Session, incarnation);
     }
     static IReadOnlyList<SessionProcess> Followed(ISessionLauncher l, string session, SessionProcess process)
@@ -238,6 +240,12 @@ public sealed class SessionService
     internal bool RecordSeat(string session, SessionProcess process)
     {
         try { return launcher is { } l && (l.LaunchedSession(session, process) || l.RecordSeated(session, process)); }
+        catch (InvalidOperationException) { return false; }
+    }
+    // No launch record here names this process, so a seat on it would not hold until RecordSeat restores one.
+    internal bool Unrecorded(string session, SessionProcess process)
+    {
+        try { return launcher is { } l && !l.LaunchedSession(session, process); }
         catch (InvalidOperationException) { return false; }
     }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.

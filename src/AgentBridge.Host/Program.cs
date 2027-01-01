@@ -1338,6 +1338,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // press only, a live session whose launch record was lost, recorded as it is seated.
     manage.SeatProcess = service.PersonSeatableProcess;
     manage.SeatRecord = service.RecordSeat;
+    manage.SeatUnrecorded = service.Unrecorded;
     manage.SeatAudit = row => agentAudit.Append(row);
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));

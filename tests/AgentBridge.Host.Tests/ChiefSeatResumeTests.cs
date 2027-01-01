@@ -27,7 +27,10 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
             start.Committed?.Invoke(session);
             return Task.FromResult<string?>(null);
         }
-        public bool Owns(Guid k, SessionProcess process) => k == key && process.Id == 7100;
+        // Its keeper also runs the live runtime a lost-record seat finds (7300), when it is that keeper's.
+        public int Also;
+        public bool Owns(Guid k, SessionProcess process) => k == key && (process.Id == 7100 || process.Id == Also);
+        public Guid? KeeperOf(string session, SessionProcess process) => session == Session && Owns(key, process) ? key : null;
     }
 
     SessionService Sessions(LaunchService launcher) => new(source, new("dev", "fixture", "windows", "1"), launcher: launcher);
@@ -35,12 +38,15 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
     static AgentsChange MakeChief(string session) => new(null, null, null, null, true, "chief", ChiefSessionNamed: true, ChiefSession: session);
 
     // Launched here headless as pid 7099, then resumed by an app update into its keeper's new runtime.
-    LaunchService ResumedAfterAnUpdate(Action<LaunchService>? before = null)
+    LaunchService ResumedAfterAnUpdate(Action<LaunchService>? before = null, bool recorded = true, int also = 0)
     {
         var key = Guid.NewGuid();
-        var launcher = Launcher(Config(), headless: new Resuming(f, key, app), follow: TimeSpan.FromSeconds(30));
-        launcher.Provenance.Preparing(key, Session, headless: true);
-        launcher.Provenance.Bound(key, Session, new(7099, Before));
+        var launcher = Launcher(Config(), headless: new Resuming(f, key, app) { Also = also }, follow: TimeSpan.FromSeconds(30));
+        if (recorded)
+        {
+            launcher.Provenance.Preparing(key, Session, headless: true);
+            launcher.Provenance.Bound(key, Session, new(7099, Before));
+        }
         before?.Invoke(launcher);
         launcher.ResumeSuspended(CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => logged.ToArray().Any(l => l.Contains("registered (pid 7100)")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged.ToArray()));
@@ -95,6 +101,50 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
         Assert.Equal((Session, 7300), (ChiefSeat.Read(Seats).Seat!.Session, ChiefSeat.Read(Seats).Seat!.Pid));
         // Recorded as it was seated, so the seat's holder check reads it.
         Assert.Equal(source.ProcessOf(Session), sessions.SeatableProcess(Session));
+    }
+
+    // r5115108893: a headless session seated with its record lost is recorded under its keeper's launch, so the host's next resume moves the seat.
+    [Fact]
+    public async Task A_headless_session_seated_with_its_record_lost_keeps_its_seat_when_the_host_resumes_it()
+    {
+        await LiveWithoutRecord();
+        ResumedAfterAnUpdate(l =>
+        {
+            ChiefSeat.Track(l, Seats);
+            var sessions = Sessions(l);
+            var (outcome, _, detail) = ManageAgents.Apply(Seats, MakeChief(Session), new(sessions.PersonSeatableProcess, (_, _) => true, sessions.RecordSeat));
+            Assert.True(outcome == ManageOutcome.Done, detail);
+            f.Processes.Exit(AgentKind.Copilot, 7300);
+        }, recorded: false, also: 7300);
+        Assert.Equal(7100, ChiefSeat.Read(Seats).Seat!.Pid);
+    }
+
+    // r5115108906: a stop between the record following the resume and the seat's write leaves the seat behind; the next start moves it on.
+    [Fact]
+    public void A_seat_left_behind_by_a_stop_after_the_record_followed_is_moved_on_at_the_next_start()
+    {
+        Assert.True(ChiefSeat.Write(Seats, new(ChiefSeat.Version, "chief", Session, Before, "person", 7099, Before)));
+        ResumedAfterAnUpdate();
+        Assert.Equal(7099, ChiefSeat.Read(Seats).Seat!.Pid);
+        var restarted = Launcher(Config());
+        ChiefSeat.Track(restarted, Seats);
+        var seat = ChiefSeat.Read(Seats).Seat!;
+        Assert.True(source.ProcessOf(Session)!.Is(seat.Pid, seat.Started.UtcTicks), $"seat {seat.Pid}");
+    }
+
+    // r5115108922: a press whose seat already names the live process, but whose launch record was lost, restores the record, audited.
+    [Fact]
+    public async Task A_press_on_a_seat_whose_launch_record_was_lost_restores_the_record()
+    {
+        var sessions = Sessions(await LiveWithoutRecord());
+        var live = source.ProcessOf(Session)!;
+        Assert.True(ChiefSeat.Write(Seats, new(ChiefSeat.Version, "chief", Session, Before, "person", live.Id, live.StartedAt!.Value)));
+        var audited = new List<string>();
+        var (outcome, _, detail) = ManageAgents.Apply(Seats, MakeChief(Session),
+            new(sessions.PersonSeatableProcess, (_, o) => { audited.Add(o); return true; }, sessions.RecordSeat, sessions.Unrecorded));
+        Assert.True(outcome == ManageOutcome.Done, detail);
+        Assert.Equal(["attempted", "done"], audited);
+        Assert.Equal(live, sessions.SeatableProcess(Session));
     }
 
     [Theory]

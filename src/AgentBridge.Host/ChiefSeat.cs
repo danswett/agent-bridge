@@ -51,7 +51,22 @@ internal static class ChiefSeat
 
     // S59: when this host's launch record of the seated session follows it to a new process (its own headless resume, or its keeper
     // reconnecting), the seat follows too, so the Chief keeps its seat; a seat naming any other incarnation is left as it is.
-    internal static void Track(ISessionLauncher launcher, string folder) => launcher.SessionRebound += (session, was, now) => Follow(folder, session, was, now);
+    internal static void Track(ISessionLauncher launcher, string folder)
+    {
+        launcher.SessionRebound += (session, was, now) => Follow(folder, session, was, now);
+        Reconcile(launcher, folder);
+    }
+
+    // A seat a failed write or a stop left on the process a launch record was followed from (SuccessorOf) is moved on at the next start.
+    internal static bool Reconcile(ISessionLauncher launcher, string folder)
+    {
+        try
+        {
+            return Read(folder) is ({ } seat, true) && new SessionProcess(seat.Pid, seat.Started) is var was
+                && launcher.SuccessorOf(seat.Session, was) is { } now && Follow(folder, seat.Session, was, now);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
+    }
 
     internal static bool Follow(string folder, string session, SessionProcess was, SessionProcess now) =>
         Read(folder) is ({ } seat, true) && string.Equals(seat.Session, session, StringComparison.OrdinalIgnoreCase) && was.Is(seat.Pid, seat.Started.UtcTicks)

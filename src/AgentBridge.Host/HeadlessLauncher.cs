@@ -287,6 +287,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
 
     static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
 
+    public Guid? KeeperOf(string session, SessionProcess process) => Existing()?.LaunchOf(session) is { } key && Owns(key, process) ? key : null;
+
     static bool Under(IReadOnlyList<PeerProcess> chain, int pid, DateTimeOffset at, KeeperProcess keeper) =>
         chain is [var self, ..] && self.Id == pid && self.StartedAt is { } own && Near(own, at)
             && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));

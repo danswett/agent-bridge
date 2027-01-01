@@ -30,7 +30,9 @@ internal sealed class LaunchProvenance
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
     sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false, string? Replaces = null, string? LauncherKind = null,
     // A headless worker's resume (Preparing's supersedesFleet + resumes): the session's earlier fleet records go when this one binds, after a restart too.
-    bool Supersedes = false);
+    bool Supersedes = false,
+    // S59: the processes Follow moved this record from, newest last (at most 8): a seat left on one is reconciled (SuccessorOf).
+    IReadOnlyList<SessionProcess>? Previous = null);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -407,7 +409,7 @@ internal sealed class LaunchProvenance
             foreach (var (key, was) in owned)
             {
                 if (origins.GetValueOrDefault(key) != was) { continue; }
-                origins[key] = was with { Process = process };
+                origins[key] = was with { Process = process, Previous = [.. (was.Previous ?? []).Append(was.Process!).TakeLast(8)] };
                 moved.Add(was.Process!);
             }
             if (moved.Count > 0) { Save(); }
@@ -418,7 +420,7 @@ internal sealed class LaunchProvenance
     // S59: a person's Make Chief press seats a live session no launch record here names in its current process (lost, pruned or stale):
     // that incarnation is recorded as a person's, with no role, so the seat's holder check reads it. Refused while any record of the
     // session is unfinished or says one-shot or a non-lead role; false when a record already names the process.
-    public bool RecordSeated(string session, SessionProcess process)
+    public bool RecordSeated(string session, SessionProcess process, Guid? keeper = null)
     {
         lock (gate)
         {
@@ -426,9 +428,23 @@ internal sealed class LaunchProvenance
             Unfinished(session);
             if (process is not { Id: > 0, StartedAt: not null } || !SeatableHistory(session)) { return false; }
             if (origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && Same(o.Process, process))) { return false; }
-            origins[Guid.NewGuid()] = new(session, process, LauncherKind: "person");
+            // Under the launch key of the keeper that runs it, when one does, so its next resume follows it (Follow).
+            var key = keeper is { } k && !origins.ContainsKey(k) ? k : Guid.NewGuid();
+            origins[key] = new(session, process, LauncherKind: "person", Headless: keeper is not null);
             Save();
             return true;
+        }
+    }
+
+    // S59: the process a record of this session was followed to from this earlier one (a seat a crash left on it); none when no one record says so.
+    public SessionProcess? SuccessorOf(string session, SessionProcess was)
+    {
+        lock (gate)
+        {
+            if (unavailable) { return null; }
+            var next = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process is not null
+                && o.Previous?.Any(p => Same(p, was)) == true).Select(o => o.Process!).Distinct().ToArray();
+            return next is [var only] ? only : null;
         }
     }
 

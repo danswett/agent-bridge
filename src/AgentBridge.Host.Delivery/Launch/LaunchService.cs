@@ -115,6 +115,8 @@ public interface ISessionLauncher
     bool PersonSeatable(string session, string? folder) => false;
     // S59: a session's launch records followed it from one process to another (Follow).
     event Action<string, SessionProcess, SessionProcess>? SessionRebound { add { } remove { } }
+    // S59: the process a launch record of the session was followed to from this earlier one (LaunchProvenance.SuccessorOf).
+    SessionProcess? SuccessorOf(string session, SessionProcess was) => null;
     // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
     bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
@@ -583,7 +585,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return moved;
     }
 
-    public bool RecordSeated(string session, SessionProcess process) => provenance.RecordSeated(session, process);
+    public bool RecordSeated(string session, SessionProcess process)
+    {
+        Guid? keeper = null;
+        try { keeper = options.Headless?.KeeperOf(session, process); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the keeper of session {Short(session)} could not be read ({e.GetType().Name})"); }
+        return provenance.RecordSeated(session, process, keeper);
+    }
+
+    public SessionProcess? SuccessorOf(string session, SessionProcess was) => provenance.SuccessorOf(session, was);
 
     public bool PersonSeatable(string session, string? folder) => folder is not null && provenance.SeatableHistory(session) && Approved(folder) is not null;
 

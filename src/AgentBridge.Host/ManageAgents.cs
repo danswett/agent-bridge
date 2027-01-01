@@ -88,7 +88,8 @@ internal static class ManageAgents
 
     // #10503 S2: what a Make Chief press needs from the host: the launch-recorded incarnation it seats, and its durable audit row (target,
     // outcome), written before the seat is (Q39); false when that row could not be written.
-    internal sealed record SeatAccess(Func<string, SessionProcess?> Process, Func<string, string, bool> Audit, Func<string, SessionProcess, bool>? Record = null);
+    internal sealed record SeatAccess(Func<string, SessionProcess?> Process, Func<string, string, bool> Audit, Func<string, SessionProcess, bool>? Record = null,
+        Func<string, SessionProcess, bool>? Unrecorded = null);
 
     public static (ManageOutcome Outcome, string? Reason, string Detail) Apply(string folder, AgentsChange change) => Apply(folder, change, null);
 
@@ -138,7 +139,9 @@ internal static class ManageAgents
             var seatSame = !change.ChiefSessionNamed || (change.ChiefSession is null
                 ? seated is null && seatReadable
                 : seated is { } s && s.Role == seatRole && string.Equals(s.Session, change.ChiefSession, StringComparison.OrdinalIgnoreCase)
-                    && process is { StartedAt: { } at } && process.Is(s.Pid, s.Started.UtcTicks));
+                    && process is { StartedAt: { } at } && process.Is(s.Pid, s.Started.UtcTicks)
+                    // S59: a seat whose launch record here was lost is pressed again in full, so its record is restored, audited.
+                    && access?.Unrecorded?.Invoke(change.ChiefSession, process) != true);
             // A seat press is checked whole before anything is written (r5080631033): a seat it cannot replace, or a session this host
             // holds no launch-recorded process for, refuses it with config.json untouched; then its audit row, which must be written (Q39).
             if (!seatSame)
