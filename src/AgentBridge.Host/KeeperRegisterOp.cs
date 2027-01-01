@@ -12,8 +12,9 @@ namespace AgentBridge.Host;
 // (session-adoption.md section 4): a keeper spawned before it was turned off, or one replaying its ack after a host restart, still
 // registers. Until the registration is composed with the headless launch path (L3) the op refuses, naming the setting while it is off.
 // What the host tells its registered keeper (none of it secret: the launch's account is applied to the keeper's environment at spawn).
+// Codex: the codex executable, on a host that serves Codex keepers (X4); null otherwise, and then not in the ack at all.
 // Forms (L1, Eng R5 Dec 18) is the person's agents.headless.forms: additive on the ack with no Version bump, and absent means on.
-public sealed record KeeperHostDetails(string Account, string Store, string Copilot, bool Forms = true);
+public sealed record KeeperHostDetails(string Account, string Store, string Copilot, string? Codex = null, bool Forms = true);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
     Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel, string?>? registered = null, Func<IProtocolChannel, string?>? release = null, Func<bool>? forms = null)
@@ -53,7 +54,9 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         if (refused is not null) { return Refused(refused, "the registration was refused"); }
         // L4: the host reaches this keeper on this connection (KeeperChannels).
         registered?.Invoke(request, channel, this.release(channel));
-        return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot, forms = forms?.Invoke() ?? host.Forms };
+        var on = forms?.Invoke() ?? host.Forms;
+        return host.Codex is { } codex ? new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot, codex, forms = on }
+            : new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot, forms = on };
     }
 
     // The person's agents.headless.forms as read now. A config the host cannot read turns forms off: a form opens only on a stated or

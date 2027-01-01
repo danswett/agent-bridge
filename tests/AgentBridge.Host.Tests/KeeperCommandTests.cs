@@ -103,7 +103,7 @@ public sealed class KeeperCommandTests
     public void Run_keeps_the_drain_lock_claim_and_the_transport_close_halt()
     {
         var source = File.ReadAllText(Path.Combine(AgentPipeLaunchTests.RepositoryRoot(), "src", "AgentBridge.Host", "KeeperCommand.cs"));
-        foreach (var wiring in new[] { "KeeperDrain.ClaimAsync(", "drain-lock-held", "acp.Closed +=", "KeeperServe.TransportClosed", "claimed?.Dispose()" })
+        foreach (var wiring in new[] { "KeeperDrain.ClaimAsync(", "drain-lock-held", "acp.Closed +=", "CodexAdapter(launch, runtime, () => shut.TrySetResult())", "KeeperServe.TransportClosed", "claimed?.Dispose()" })
         {
             Assert.Contains(wiring, source, StringComparison.Ordinal);
         }

@@ -972,7 +972,7 @@ No credential is asked for: the keeper's identity is the pipe client's process i
 anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
-`{ "result": "registered", "account", "store", "copilot", "forms" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+`{ "result": "registered", "account", "store", "copilot", "codex"?, "forms" }` (the account id, the store root and `copilot`, the full path of the host's Copilot executable; `codex`, the full path of its Codex executable, only on a host that serves Codex keepers (X4). The keeper runs the one its launch's `--agent` chose, and a keeper launched to run Codex on a host that named none starts nothing; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
 `forms` (boolean) is the person's `agents.headless.forms`, read at each registration: when `false` the keeper offers the runtime no forms. It
 is additive, with no `version` change: a keeper reads an ack without it as `true`, and any other type as a bad ack.
