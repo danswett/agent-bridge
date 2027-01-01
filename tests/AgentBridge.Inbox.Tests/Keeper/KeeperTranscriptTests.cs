@@ -491,6 +491,148 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #10386: the runtime starts activity's next turn at a steer it took, so what the turn says after it is the steer's on every page: served
+    // while the turn runs, once it ends, and after a replay. A reply said after it is its own part, though no tool came between.
+    [Fact]
+    public void What_a_turn_says_after_a_steer_is_the_steers()
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder, () => now);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("agent_message_chunk", "a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            now = now.AddSeconds(2);
+            kept.Apply(Update("agent_message_chunk", "b"), "sess_1");
+            kept.Flush();
+            string[] Said() => [.. KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text)))];
+            var running = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(["p:a", "steer:b"], Said());
+            Assert.True(running[1].Running);
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal(["p:a", "steer:b"], Said());
+            Assert.Equal(running.Select(t => t.Id), KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Id));
+            now = now.AddSeconds(2);
+            var resumed = new KeeperTranscript(folder, () => now);
+            resumed.BeginReplay();
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p"), ("agent_message_chunk", "a"), ("agent_message_chunk", "b") }) { resumed.ApplyReplay(Update(kind, text)); }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            Assert.Equal(["p:a", "steer:b"], Said());
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #10768 review: what came after a steer is told by its order, not its time: a chunk on the steer's own clock tick is still the steer's.
+    [Fact]
+    public void A_chunk_on_the_steers_own_tick_is_the_steers()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder, () => DateTimeOffset.UnixEpoch);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.Apply(Update("b"));
+            kept.Serve("sess_1");
+            kept.Flush();
+            string[] Said() => [.. KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text)))];
+            Assert.Equal(["p:a", "steer:b"], Said());
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal(["p:a", "steer:b"], Said());
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #10768 review: a keeper restarted mid-turn (an app update) replays the turn whole, as one reply; the steer saved with it still holds
+    // what came after it, and what the replay adds since the save, continuing a reply it had begun as that one reply.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_replay_of_a_turn_saved_running_keeps_its_steer(bool savedB)
+    {
+        var turns = Replayed(kept => { if (savedB) { kept.Apply(Chunk("b")); } }, [Chunk("a"), Chunk("b"), Chunk("c")]);
+        Assert.Equal("p:a|steer:bc", string.Join("|", turns.Select(t => t.Prompt!.Text + ":" + string.Concat(t.Parts.Select(p => p.Text)))));
+        Assert.Single(turns[1].Parts);
+    }
+
+    // #10768 review: a tool the replay adds keeps its call though its part id is one a saved reply holds.
+    [Fact]
+    public void A_replayed_tool_is_kept_whatever_part_id_it_took()
+    {
+        var turns = Replayed(kept => kept.Apply(Chunk("b")), [Chunk("a"), Chunk("b"), Tool("r1")]);
+        Assert.Contains(turns[1].Parts, p => p.Tool?.Id == "r1");
+    }
+
+    // #10768 review: the replay's plan replaces the saved one where it was, as a plan update does.
+    [Fact]
+    public void A_replayed_plan_replaces_the_saved_one()
+    {
+        var turns = Replayed(kept => kept.Apply(Chunk("b")), [Plan("two"), Chunk("a"), Chunk("b")], Plan("one"));
+        var plan = Assert.Single(turns.SelectMany(t => t.Parts), p => p.Plan is not null);
+        Assert.Equal(("two", true), (plan.Plan!.Single().Content, turns[0].Parts.Contains(plan)));
+    }
+
+    static JsonElement Chunk(string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text } });
+    static JsonElement Tool(string id) => JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = id, kind = "execute", status = "completed" });
+    static JsonElement Plan(string content) => JsonSerializer.SerializeToElement(new { sessionUpdate = "plan", entries = new[] { new { content, status = "pending" } } });
+
+    // A turn p saved running with a steer after "a" (and first before it), then replayed by a restarted keeper.
+    static IReadOnlyList<AgentBridge.Protocol.HistoryTurn> Replayed(Action<KeeperTranscript> afterSteer, JsonElement[] replay, JsonElement? first = null)
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            var kept = new KeeperTranscript(folder, () => now);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            if (first is { } f) { kept.Apply(f); }
+            kept.Apply(Chunk("a"));
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            afterSteer(kept);
+            kept.Serve("sess_1");
+            kept.Flush();
+            now = now.AddSeconds(5);
+            var resumed = new KeeperTranscript(folder, () => now);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(JsonSerializer.SerializeToElement(new { sessionUpdate = "user_message_chunk", content = new { type = "text", text = "p" } }));
+            foreach (var update in replay) { resumed.ApplyReplay(update); }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            return KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #10768 review: a steer holds what its turn lost as the turn did (51 replies keep 50, and say so), and fits a turn's budget with its
+    // own prompt, though its turn fitted with a shorter one.
+    [Fact]
+    public void A_steers_share_of_its_turn_keeps_its_losses_and_fits()
+    {
+        var folder = Folder();
+        try
+        {
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Chunk("a"));
+            kept.Steered("sess_1", new string('q', AgentBridge.Protocol.HistoryLimits.Prompt), AgentBridge.Protocol.UserMessageFrom.Agent);
+            for (var i = 0; i <= AgentBridge.Protocol.HistoryLimits.TextsPerTurn; i++) { kept.Apply(Tool($"t{i}")); kept.Apply(Chunk($"reply {i} " + new string('x', 700))); }
+            kept.End("sess_1");
+            kept.Flush();
+            var steer = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns![^1];
+            Assert.True(steer.PartsMore > 0);
+            Assert.True(AgentBridge.Protocol.ProtocolJson.ByteCount(steer) <= AgentBridge.Protocol.HistoryLimits.MaxTurnBytes);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A cut prompt loses no part, so even in a turn over half the byte budget the saved answer must equal the replayed one (#9599 review:
     // a 4097-char prompt of U+0080 and nothing else).
     [Fact]
