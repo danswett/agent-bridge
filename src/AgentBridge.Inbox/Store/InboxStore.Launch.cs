@@ -287,8 +287,8 @@ public sealed partial class InboxStore
         return true;
     });
 
-    // #10759: read alone, for an update's check before its departure commits.
-    public bool TurnInFlight(string session) => InFlight(session);
+    // #10759: read alone, for an update's check before its departure commits, under the gate as every other read (#10759 review).
+    public bool TurnInFlight(string session) { lock (gate) { return InFlight(session); } }
     // movedSince (#10714): only work whose receipt last moved then or later (none recorded counts as moved).
     bool InFlight(string session, DateTimeOffset movedSince = default) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
         " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND IFNULL(r.reason, '') IN ($6, $8, $9, $10))" +

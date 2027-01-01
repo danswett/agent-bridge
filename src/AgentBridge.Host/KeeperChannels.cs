@@ -398,10 +398,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && between.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
     }
 
-    // #10759: the launch's keeper said, on its connection now, that it answers the probe.
-    public bool Probes(Guid request)
+    // #10759 review: every launch whose keeper answers the probe, with the connection it said so on, read in one step.
+    public IReadOnlyDictionary<Guid, IProtocolChannel> Probing()
     {
-        lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && probing.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
+        lock (gate) { return probing.Where(p => channels.TryGetValue(p.Key, out var now) && ReferenceEquals(now, p.Value) && now.IsOpen).ToDictionary(p => p.Key, p => p.Value); }
     }
 
     // #10271 Q36: the launch's connection, observed in one step: open, never asked to end, reported since any replacement (one that has not is
@@ -423,8 +423,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null) => AskAsync(request, ct, on, probe: false);
 
     // #10759: asks the keeper whether its session is between turns (keeper.between-turns), as EndIfBetweenAsync asks but ending nothing:
-    // Ending is true when it answered between, false with the turn it named when in a turn; null and Unanswered as there.
-    public Task<KeeperEndAnswer?> ProbeBetweenAsync(Guid request, CancellationToken ct) => AskAsync(request, ct, null, probe: true);
+    // Ending is true when it answered between, false with the turn it named when in a turn; null and Unanswered as there. Asked only on the
+    // connection on, if given: another in its place answers as in a turn.
+    public Task<KeeperEndAnswer?> ProbeBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null) => AskAsync(request, ct, on, probe: true);
 
     async Task<KeeperEndAnswer?> AskAsync(Guid request, CancellationToken ct, IProtocolChannel? on, bool probe)
     {

@@ -1002,6 +1002,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 throw new TurnsBusyException(loading,
                     $"{loading} headless session{(loading == 1 ? " is" : "s are")} still loading a resumed session", resumed: held is not null);
             }
+            // #10759 review: which keepers answer the probe, and on which connection, read with the keepers below; one whose link is lost
+            // by the probe refuses the stop rather than being left out of it.
+            var probing = Channels.Probing();
             var earlier = StillAwaited([]);
             var keepers = Connected(current);
             List<KeeperHold> suspended;
@@ -1080,7 +1083,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             // #10759: an update that may refuse asks first, of every keeper that can be probed, whether it is between turns, and asks none to
             // end until all have said so: one in a turn, silent or unreached refuses the stop with every session given back as it was, so a
             // refused update ends none.
-            if (!press && await NotBetweenAsync([.. asked.Select(h => (h.Request, h.Session))], ct) is { } blocked)
+            if (!press && await NotBetweenAsync([.. asked.Select(h => (h.Request, h.Session))], probing, ct) is { } blocked)
             {
                 if (Release(current, suspended) is { } lost) { LinkLost?.Invoke(lost); }
                 Track(current, suspended);
@@ -1222,37 +1225,44 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         catch (Exception e) when (e is not OutOfMemoryException) { return (false, false, null); }
     }
 
-    // #10759: the first of these keepers that can be probed and did not say, within EndSend, that it is between turns (in a turn, silent or
-    // unreached), said for the log; null when every one did. Each is asked at once; none is asked to end.
-    async Task<string?> NotBetweenAsync(IReadOnlyList<(Guid Request, string Session)> keepers, CancellationToken ct)
+    // #10759: the first of these keepers that did not say, within EndSend, that it is between turns, said for the log; null when every one
+    // did. One whose link is gone cannot be asked to end either (#10759 review), so it is first; each that answers the probe (probing, read
+    // with the list) is then asked on that connection at once, and one in a turn, silent, unreached or replaced is next. None is asked to end.
+    async Task<string?> NotBetweenAsync(IReadOnlyList<(Guid Request, string Session)> keepers, IReadOnlyDictionary<Guid, AgentBridge.Transport.IProtocolChannel> probing,
+        CancellationToken ct)
     {
-        var probed = keepers.Where(k => Channels.Probes(k.Request)).ToList();
+        static string Named(string session) => $"headless session {session[..Math.Min(8, session.Length)]}";
+        var open = Channels.Connected();
+        if (keepers.FirstOrDefault(k => !open.Contains(k.Request)) is { Session: { } gone }) { return $"{Named(gone)} lost its link to the host"; }
+        var probed = keepers.Where(k => probing.ContainsKey(k.Request)).ToList();
         if (probed.Count == 0) { return null; }
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bound.CancelAfter(EndSend);
         var answers = await Task.WhenAll(probed.Select(async k =>
         {
-            try { return await Channels.ProbeBetweenAsync(k.Request, bound.Token); }
+            try { return await Channels.ProbeBetweenAsync(k.Request, bound.Token, probing[k.Request]); }
             catch (Exception e) when (e is not OutOfMemoryException) { return null; }
         }));
         for (var i = 0; i < probed.Count; i++)
         {
-            var named = $"headless session {probed[i].Session[..Math.Min(8, probed[i].Session.Length)]}";
             if (answers[i] is { Ending: true }) { continue; }
-            return answers[i] is { Answered: true } a ? $"{named} found turn {a.Turn ?? "?"} open" : $"{named} did not say whether it is between turns";
+            return answers[i] is { Answered: true } a ? $"{Named(probed[i].Session)} found turn {a.Turn ?? "?"} open" : $"{Named(probed[i].Session)} did not say whether it is between turns";
         }
         return null;
     }
 
     // #10759: why an update's stop would be refused now for its headless sessions, or null; asked by an Update now before its departure
-    // commits (UpdateService), since a committed departure is never given back. A resume still loading, work in flight or a reported open
-    // turn on any session, or a keeper that can be probed and is not between turns; nothing is suspended or ended.
+    // commits (UpdateService), since a committed departure is never given back. A resume still loading, a keeper an earlier attempt suspended
+    // still running (#10759 review: the stop is not complete while it is), work in flight or a reported open turn on any session, or a keeper
+    // that is not between turns; nothing is suspended or ended. The caller's cancellation is thrown, never said as a keeper's silence.
     public async Task<string?> UpdateBlockerAsync(CancellationToken ct = default)
     {
         try
         {
             if (Existing() is not { } current) { return null; }
             if (Loading(current) is > 0 and var loading) { return $"{loading} headless session(s) still loading a resumed session"; }
+            var probing = Channels.Probing();
+            if (StillAwaited([]).Count is > 0 and var earlier) { return $"{earlier} headless keeper(s) an earlier attempt suspended have not exited"; }
             var keepers = Connected(current).Select(k => (Request: k.Key, Session: current.Launch(k.Key)?.Session)).Where(k => k.Session is not null)
                 .Select(k => (k.Request, Session: k.Session!)).ToList();
             var now = clock();
@@ -1260,7 +1270,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             {
                 return $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
             }
-            return await NotBetweenAsync(keepers, ct);
+            var blocked = await NotBetweenAsync(keepers, probing, ct);
+            ct.ThrowIfCancellationRequested();
+            return blocked;
         }
         catch (Exception e) when (e is not OutOfMemoryException and not OperationCanceledException)
         {
