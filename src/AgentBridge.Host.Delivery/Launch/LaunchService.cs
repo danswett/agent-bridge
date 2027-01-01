@@ -587,9 +587,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public bool RecordSeated(string session, SessionProcess process)
     {
-        Guid? keeper = null;
+        Guid? keeper;
         try { keeper = options.Headless?.KeeperOf(session, process); }
-        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the keeper of session {Short(session)} could not be read ({e.GetType().Name})"); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // r5115226177: recorded under a random key, its next resume could not follow it; the press is refused to be tried again.
+            log($"launch: the keeper of session {Short(session)} could not be read ({e.GetType().Name}); its record is not made");
+            return false;
+        }
         return provenance.RecordSeated(session, process, keeper);
     }
 

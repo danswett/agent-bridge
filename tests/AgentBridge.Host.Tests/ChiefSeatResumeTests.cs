@@ -28,9 +28,11 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
             return Task.FromResult<string?>(null);
         }
         // Its keeper also runs the live runtime a lost-record seat finds (7300), when it is that keeper's.
-        public int Also;
-        public bool Owns(Guid k, SessionProcess process) => k == key && (process.Id == 7100 || process.Id == Also);
-        public Guid? KeeperOf(string session, SessionProcess process) => session == Session && Owns(key, process) ? key : null;
+        public int Also, KeeperFails;
+        public bool Proven = true;
+        public bool Owns(Guid k, SessionProcess process) => Proven && k == key && (process.Id == 7100 || process.Id == Also);
+        public Guid? KeeperOf(string session, SessionProcess process) =>
+            KeeperFails-- > 0 ? throw new IOException("the launch store is busy") : session == Session && Owns(key, process) ? key : null;
     }
 
     SessionService Sessions(LaunchService launcher) => new(source, new("dev", "fixture", "windows", "1"), launcher: launcher);
@@ -38,10 +40,10 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
     static AgentsChange MakeChief(string session) => new(null, null, null, null, true, "chief", ChiefSessionNamed: true, ChiefSession: session);
 
     // Launched here headless as pid 7099, then resumed by an app update into its keeper's new runtime.
-    LaunchService ResumedAfterAnUpdate(Action<LaunchService>? before = null, bool recorded = true, int also = 0)
+    LaunchService ResumedAfterAnUpdate(Action<LaunchService>? before = null, bool recorded = true, int also = 0, int keeperFails = 0)
     {
         var key = Guid.NewGuid();
-        var launcher = Launcher(Config(), headless: new Resuming(f, key, app) { Also = also }, follow: TimeSpan.FromSeconds(30));
+        var launcher = Launcher(Config(), headless: new Resuming(f, key, app) { Also = also, KeeperFails = keeperFails }, follow: TimeSpan.FromSeconds(30));
         if (recorded)
         {
             launcher.Provenance.Preparing(key, Session, headless: true);
@@ -104,18 +106,28 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
     }
 
     // r5115108893: a headless session seated with its record lost is recorded under its keeper's launch, so the host's next resume moves the seat.
-    [Fact]
-    public async Task A_headless_session_seated_with_its_record_lost_keeps_its_seat_when_the_host_resumes_it()
+    // r5115226177: a keeper that cannot be read refuses the press to be tried again, never recorded under a key no resume can follow.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task A_headless_session_seated_with_its_record_lost_keeps_its_seat_when_the_host_resumes_it(int keeperFails)
     {
         await LiveWithoutRecord();
         ResumedAfterAnUpdate(l =>
         {
             ChiefSeat.Track(l, Seats);
             var sessions = Sessions(l);
-            var (outcome, _, detail) = ManageAgents.Apply(Seats, MakeChief(Session), new(sessions.PersonSeatableProcess, (_, _) => true, sessions.RecordSeat));
+            var access = new ManageAgents.SeatAccess(sessions.PersonSeatableProcess, (_, _) => true, sessions.RecordSeat);
+            if (keeperFails > 0)
+            {
+                var (refused, _, said) = ManageAgents.Apply(Seats, MakeChief(Session), access);
+                Assert.Equal((ManageOutcome.Failed, null), (refused, ChiefSeat.Read(Seats).Seat));
+                Assert.Contains("try again", said);
+            }
+            var (outcome, _, detail) = ManageAgents.Apply(Seats, MakeChief(Session), access);
             Assert.True(outcome == ManageOutcome.Done, detail);
             f.Processes.Exit(AgentKind.Copilot, 7300);
-        }, recorded: false, also: 7300);
+        }, recorded: false, also: 7300, keeperFails: keeperFails);
         Assert.Equal(7100, ChiefSeat.Read(Seats).Seat!.Pid);
     }
 
@@ -145,6 +157,33 @@ public sealed class ChiefSeatResumeTests : LaunchFlowFixture
         Assert.True(outcome == ManageOutcome.Done, detail);
         Assert.Equal(["attempted", "done"], audited);
         Assert.Equal(live, sessions.SeatableProcess(Session));
+    }
+
+    // r5115226201: the seat's holder check after the host resumed the seated Chief, by the keeper-rooted credential its new runtime uses (Jz-6U).
+    static readonly DateTimeOffset KeeperStart = DateTimeOffset.UtcNow.AddMinutes(-2);
+    static AgentCredential KeeperCredential() => new("cred", Session, "h" + Guid.NewGuid().ToString("N"), 50, KeeperStart, AgentProtocol.ScopeReadReply, 0, [],
+        DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1));
+
+    [Theory]
+    [InlineData(false, true, true)]    // the record follows the resume at the check itself
+    [InlineData(true, true, true)]     // the record followed, and a stop left the seat on its predecessor
+    [InlineData(false, false, false)]  // a runtime its launch's keeper does not prove is never the Chief
+    public async Task A_seated_Chief_the_host_resumed_is_still_the_Chief_only_under_its_own_keeper(bool followedFirst, bool proven, bool chief)
+    {
+        var key = Guid.NewGuid();
+        var launcher = Launcher(Config(), headless: new Resuming(f, key, app) { Proven = proven });
+        launcher.Provenance.Preparing(key, Session, headless: true);
+        launcher.Provenance.Bound(key, Session, new(7099, Before));
+        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        await source.RefreshAsync();
+        var live = source.ProcessOf(Session)!;
+        var sessions = new SessionService(source, new("dev", "fixture", "windows", "1"), launcher: launcher)
+        {
+            Ancestry = pid => new(pid == live.Id ? [new(live.Id, live.StartedAt!.Value, "copilot.exe"), new(50, KeeperStart, "agent-bridge-host.exe")] : [], true),
+        };
+        if (followedFirst) { Assert.NotEmpty(launcher.Follow(Session, live)); }
+        Assert.Equal(chief, sessions.HoldsSeat(KeeperCredential(), 7099, Before));
     }
 
     [Theory]

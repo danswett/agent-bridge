@@ -181,18 +181,18 @@ internal static class ManageAgents
     static (ManageOutcome Outcome, string? Reason, string Detail) Seat(string folder, AgentsChange change, string? role, SessionProcess? process,
         SeatAccess access, bool configWritten)
     {
-        bool done;
+        bool done, recorded = true;
         try
         {
             // S59: a person's seat of a session whose launch record was lost records that incarnation first (SessionService.RecordSeat).
             done = change.ChiefSession is null ? ChiefSeat.Clear(folder) || true
-                : access.Record?.Invoke(change.ChiefSession, process!) != false
+                : (recorded = access.Record?.Invoke(change.ChiefSession, process!) != false)
                     && ChiefSeat.Write(folder, new(ChiefSeat.Version, role!, change.ChiefSession, DateTimeOffset.UtcNow, "person", process!.Id, process.StartedAt!.Value));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { done = false; }
         access.Audit(change.ChiefSession ?? "clear", done ? "done" : "failed");
         return done ? (ManageOutcome.Done, null, Summary(change))
-            : (ManageOutcome.Failed, ManageReason.Unavailable, $"the Chief seat could not be written{(configWritten ? "; the other agent settings were" : "; nothing was changed")}");
+            : (ManageOutcome.Failed, ManageReason.Unavailable, $"{(recorded ? "the Chief seat could not be written" : "that session's launch record could not be restored here; try again")}{(configWritten ? "; the other agent settings were" : "; nothing was changed")}");
     }
 
     static string Summary(AgentsChange c) => string.Join(", ", new[]
