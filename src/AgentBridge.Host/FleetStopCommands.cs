@@ -349,6 +349,11 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 var listed = source.Get(selected) is not null;
                 if (!listed && recorded is { Count: 0 }) { return "target-not-found"; }
                 if (listed && bound is not null && !Ended(bound) || !RecordedGone(recorded)) { return Scope("no-process"); }
+                // #10752 review: one already ended this incarnation (the gate audit counts a second success of it as invalidating the window):
+                // it is not found again, and nothing more is written.
+                var incarnation = StopAudit.Identity(Guid.Parse(selected), bound?.Id ?? 0, bound?.StartedAt ?? DateTimeOffset.UnixEpoch);
+                if (rows.Any(r => r.Action == Ops.SessionStop && r.Target == selected && r.Outcome == "ended"
+                    && r.Gate is { Phase: "terminal" } g && g.Incarnation == incarnation)) { return "target-not-found"; }
                 if (Machine() is { } machine) { return machine; }
                 (alreadyGone, goneProcess) = (true, bound);
                 target = new(selected, new(bound?.Id ?? 0, bound?.StartedAt ?? DateTimeOffset.UnixEpoch));

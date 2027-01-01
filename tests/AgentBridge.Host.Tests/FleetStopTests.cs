@@ -1540,6 +1540,22 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal([$"fleet end {id[..8]}: refused scope (process-changed)"], logs);
         Assert.True(credentials.LaunchGate.SessionEnded(id));
     }
+    // #10752 review: an unlisted session a launch here recorded is ended as gone once; a second end with a new request id finds nothing to end,
+    // so the gate audit never sees two successful stops of one incarnation (which invalidates its window).
+    [Fact]
+    public async Task A_second_already_gone_end_with_a_new_request_is_not_found_and_keeps_the_audit_valid()
+    {
+        var since = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var handler = Recorded("grant");
+        source.Sessions = [];
+        source.Binding = _ => null;
+        control.Exited = true;
+        var first = await EndByRecord(handler);
+        var second = await EndByRecord(handler);
+        Assert.Equal((("ended", (string?)null), ("refused", (string?)"target-not-found"), 0),
+            ((first.Outcome, first.Reason), (second.Outcome, second.Reason), injector.Calls));
+        Assert.False(GateAuditProjection.ReadWindow(Folder, since).Invalidated);
+    }
     // #10752 review: the kill switch turned on while the end waits for discovery refuses it with that code; nothing reads ended, the slot is kept.
     [Fact]
     public async Task A_kill_switch_turned_on_while_the_end_waits_for_discovery_refuses_it()
