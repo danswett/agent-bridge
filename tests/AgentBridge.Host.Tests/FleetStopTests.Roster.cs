@@ -13,7 +13,8 @@ public sealed partial class FleetStopTests
         internal bool Unavailable;
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
-            Reads++;
+            // Batch rows read concurrently (one Task.Run each): a plain ++ lost one of two reads on CI (#10752).
+            Interlocked.Increment(ref Reads);
             if (Unavailable) { throw new IOException("private fixture text"); }
             return Task.FromResult(new FleetRosterSnapshot("123", Machines));
         }

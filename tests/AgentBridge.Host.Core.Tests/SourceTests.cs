@@ -8,6 +8,68 @@ public class SourceTests
     const string Id = "88888888-8888-4888-8888-888888888888";
 
     static List<SessionEvent> Drain(SessionSubscription s) => DiscoveryTests.Drain(s);
+    static Task<bool> Forget(SessionSource source, string id, SessionProcess? gone) => source.ForgetGoneAsync(id, gone, remove => { remove(); return true; });
+
+    // #10752 review (Q43 P2-2): a console resume between the old process's exit and the next pass is found by the fresh pass the end runs
+    // first, bound to its new process, so the row is not forgotten.
+    [Fact]
+    public async Task A_console_resume_before_the_next_pass_is_not_forgotten_as_gone()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, lockPid: null), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100, $"copilot --session-id {Id}", Fixture.T0.AddMinutes(-5));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var bound = source.ProcessOf(Id);
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        f.Processes.Run(AgentKind.Copilot, 101, $"copilot --resume --session-id {Id}", Fixture.T0.AddMinutes(-1));
+        Assert.False(await Forget(source, Id, bound));
+        Assert.Equal(101, source.ProcessOf(Id)?.Id);
+    }
+
+    // #10751: an end that proved a session's process gone drops its row at once, so the fleet roster stops publishing it; a row bound to
+    // another process than the one proven gone is kept.
+    [Fact]
+    public async Task A_dead_session_is_no_longer_published_after_its_end()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        var bound = source.ProcessOf(Id);
+        Assert.False(await Forget(source, Id, new(101, Fixture.T0)));
+        Assert.Single(source.Snapshot());
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        Assert.True(await Forget(source, Id, bound));
+        Assert.Empty(source.Snapshot());
+        Assert.Null(source.Get(Id));
+        Assert.Contains(Drain(subscription), e => e.Name == Events.SessionRemove);
+        await source.RefreshAsync();
+        Assert.Empty(source.Snapshot());
+    }
+
+    // #10752 review: a hold a pass started while the end waited for it leaves discovery incomplete, so nothing is accepted as gone then,
+    // not even a row the pass did not list; nor before the first pass has read anything.
+    [Fact]
+    public async Task A_dead_session_is_not_forgotten_while_discovery_is_held_or_unread()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0);
+        await using var source = f.Source();
+        Assert.False(await Forget(source, Id, null));
+        await source.RefreshAsync();
+        var bound = source.ProcessOf(Id);
+        f.Processes.Unreadable(AgentKind.Copilot);
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        await source.RefreshAsync();
+        Assert.NotNull(source.Held);
+        Assert.False(await Forget(source, Id, bound));
+        Assert.False(await Forget(source, Guid.NewGuid().ToString(), null));
+        Assert.Single(source.Snapshot());
+    }
 
     [Fact]
     public async Task Queue_deferrals_update_list_get_and_upserts_without_changing_the_delivery_guard()
