@@ -511,7 +511,19 @@ public sealed partial class AgentAuditLog
                             Proven[memoKey] = streams = [];
                             ProvenOrder.Enqueue(memoKey);
                         }
-                        streams[launch] = proven.ToImmutable();
+                        var fresh = proven.ToImmutable();
+                        // A snapshot's proof can be older than a memo this host's append advanced after the snapshot was taken
+                        // (Copilot on #10750): it never replaces a longer memo of the same file, nor drops one for a day the
+                        // snapshot did not see, or the next append would parse that whole day again under the lock.
+                        if (view is not null && streams.TryGetValue(launch, out var current))
+                        {
+                            foreach (var (day, memo) in current)
+                            {
+                                if (fresh.TryGetValue(day, out var mine) ? mine.Id == memo.Id && mine.Length < memo.Length
+                                    : File.Exists(Path.Combine(folder, day))) { fresh = fresh.SetItem(day, memo); }
+                            }
+                        }
+                        streams[launch] = fresh;
                     }
                 }
                 return ((chainOnly || !gated || ReadHead(folder, launch) is { Sequence: > 0 }) && (chainOnly || HeadFault(folder, launch) == "none"), legacy);

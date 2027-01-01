@@ -319,6 +319,36 @@ public sealed class AuditIncrementalReadTests(ITestOutputHelper output) : IDispo
         Assert.Equal(Cold().Rows, warm.Rows);
     }
 
+    // Copilot on #10750: a snapshot read finished after an append must not set the shared memos back to the snapshot's
+    // length, or the next append parses the whole active day again under the audit lock.
+    [Fact]
+    public void A_snapshot_read_finished_after_an_append_never_sets_the_memos_back()
+    {
+        // The last seeded day is today, so it is the day the appends extend.
+        Seed(Audit, today.AddDays(1), days: 2, pairsPerDay: 4, padPerDay: 400);
+        Delivery.Staging.PrivateFolder.Ensure(Audit);
+        var audit = new AgentAuditLog(Profile, log: output.WriteLine);
+        AgentAuditEntry Reply() => new("local", Guid.NewGuid().ToString(), Principal, [], "agent.reply", "target", "delivered");
+        Assert.True(audit.Append(Reply()));
+        Assert.True(GateAuditProjection.Load(Profile).Complete);
+        Assert.True(audit.Append(Reply()));
+        using (var snapshot = AuditSnapshot.Capture(Audit, shared: true))
+        {
+            Assert.True(audit.Append(Reply()));
+            Assert.Equal(0, AuditCommands.Read(["audit", "--profile", "selected"], root, TextWriter.Null, TextWriter.Null, _ => { }, snapshot: snapshot));
+        }
+        var day = new FileInfo(Directory.GetFiles(Audit, "agents-*.jsonl").Order(StringComparer.Ordinal).Last()).Length;
+        Assert.True(day > 200 * 1024, $"the active day is {day} bytes");
+        AgentAuditLog.ChainBytesRead = 0;
+        Assert.True(audit.Append(Reply()));
+        Assert.InRange(AgentAuditLog.ChainBytesRead, 1, 48 * 1024);
+        AuditCommands.LinesParsed = 0;
+        var (rows, complete) = GateAuditProjection.Load(Profile);
+        Assert.InRange(AuditCommands.LinesParsed, 1, 4);
+        Assert.True(complete);
+        Assert.Equal(Cold().Rows.Length, rows.Count);
+    }
+
     // #10750 review rule: growth alone is never trusted. An edit made beside another writer's append reads as cold.
     [Fact]
     public void A_day_edited_and_grown_by_another_writer_reads_as_cold()

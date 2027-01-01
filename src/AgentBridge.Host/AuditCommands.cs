@@ -132,6 +132,16 @@ public static class AuditCommands
                 PrefixOrder.Remove(key);
                 if (PrefixOrder.Count >= 64) { Prefixes.Remove(PrefixOrder[0]); PrefixOrder.RemoveAt(0); }
                 PrefixOrder.Add(key);
+                // The snapshot may be older than a prefix this host's append advanced after it was taken: that longer prefix of
+                // the same file stays, and so does one for a day the snapshot did not see (Copilot on #10750).
+                if (Prefixes.TryGetValue(key, out var current))
+                {
+                    foreach (var (day, prefix) in current)
+                    {
+                        if (kept.TryGetValue(day, out var mine) ? mine.Id == prefix.Id && mine.Stamped < prefix.Stamped
+                            : !seen.Exists(day) && File.Exists(Path.Combine(folder, day))) { kept[day] = prefix; }
+                    }
+                }
                 Prefixes[key] = kept.ToImmutable();
             }
             return 0;
