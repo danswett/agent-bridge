@@ -815,6 +815,14 @@ public sealed class UpdateService
                 log($"update now: cleared for a slot install of {press.Release}, asked from {press.Signed.By}; the host keeps running");
                 return UpdateDeparture.Cleared();
             }
+            // #10759: the stop this departure leads to refuses while a headless session is not between turns, and a committed departure is
+            // never given back (the watchdog restarts the host), so that is asked before anything is announced: the press waits, and the
+            // host keeps serving with every session as it was.
+            if (parts.HeadlessBlocker is { } headless && await headless(cancellationToken) is { } notBetween)
+            {
+                log($"update now: not departing yet: {notBetween}");
+                return UpdateDeparture.Waiting(UpdateWaitingCode.TurnRunning);
+            }
             var receipt = await parts.Lifecycle.AnnouncePlanned(held, cancellationToken);
             if (receipt.Value is null) { return UpdateDeparture.Refused(ManageService.Reason(receipt.Reason)); }
             // Outside the fence: read-only may probe processes, and other profiles' hosts are listed.

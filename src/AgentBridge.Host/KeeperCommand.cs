@@ -136,7 +136,7 @@ public static class KeeperCommand
                         // N6b (#8288 row 6): and the form it has open, none said as Guid.Empty.
                         () => adapter.OpenForm ?? Guid.Empty,
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, u, l, b, q, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l, b, q), ct: c), "reported"),
+                        async (t, u, l, b, q, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends, l, b, q, probe: true), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
                     // the session is named and its drain owned (the drain's start), since a rearm may send a prompt at once.
@@ -161,7 +161,10 @@ public static class KeeperCommand
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),
                         // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
                         c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
-                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task);
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task,
+                        // #10759: and answers the host's probe by the same decision, closing nothing (probe: true in each report above).
+                        probeBetween: c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.IsBetweenTurns(out var open), open),
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c, probe: true));
                     if (code == KeeperServe.TransportClosed)
                     {
                         error.WriteLine($"{KeeperServe.TransportClosedCode} keeper: the ACP transport closed with the runtime still running; the runtime was ended so the host can resume it");

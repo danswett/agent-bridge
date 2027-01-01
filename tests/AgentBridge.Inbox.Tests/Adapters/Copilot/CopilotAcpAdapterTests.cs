@@ -2303,6 +2303,17 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(adapter.TryCloseBetweenTurns(out _));
     }
 
+    // #10759: the host's probe decides as the end does but closes nothing: a prompt after it still goes.
+    [Fact]
+    public async Task A_probe_between_turns_closes_nothing()
+    {
+        await Ready();
+        Assert.True(adapter.IsBetweenTurns(out var open));
+        Assert.Null(open);
+        await adapter.SendAsync(Env("after"), default);
+        await Prompted("after");
+    }
+
     // #9796 review: with no session yet, or after the transport is lost, whether a turn runs is unknown, so the keeper never closes.
     [Fact]
     public async Task End_if_between_refuses_before_the_session_is_known_and_after_the_transport_is_lost()

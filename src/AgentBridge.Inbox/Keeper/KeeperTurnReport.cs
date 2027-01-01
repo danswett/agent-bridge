@@ -41,7 +41,7 @@ public static class KeeperTurnReport
     // said (none open, sent as null); null (left out) is unknown.
 
     public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null, IReadOnlyList<string>? commands = null,
-        int? backgroundWork = null, Guid? openQuestion = null)
+        int? backgroundWork = null, Guid? openQuestion = null, bool probe = false)
     {
         var data = new JsonObject
         {
@@ -50,6 +50,8 @@ public static class KeeperTurnReport
         };
         if (t?.Fault is { } fault) { data["fault"] = fault; }
         if (ends is not null) { data["ends"] = ends; }
+        // #10759: a keeper that answers KeeperEndIfBetween.Probe says so; left out otherwise.
+        if (probe) { data["probe"] = true; }
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
         // N10b (#9758, Eng m906): usage rides here until §11.4 lands, left out when unknown (never 0 or null) as oldest is; so are its parts.
         if (usage is { } u)
