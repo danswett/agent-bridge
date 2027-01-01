@@ -1241,6 +1241,50 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(busy.Key)!.Suspended);
     }
 
+    // #10759: a keeper that answers the probe is asked, before any keeper is asked to end, whether it is between turns. One in a turn (or
+    // silent) refuses the stop with no keeper asked to end: every session is given back registered as it was and none is resumed. Once every
+    // one says between, each is asked to end and the stop goes on.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_update_one_turn_refuses_ends_no_session()
+    {
+        var headless = Open();
+        var (idle, busy, other) = (await Named(headless), await Named(headless), await Named(headless));
+        foreach (var k in new[] { idle, busy, other })
+        {
+            Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null,
+                ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends, probe: true)), DateTimeOffset.UtcNow));
+        }
+        void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, bool probe, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn, probe))));
+        IReadOnlyList<KeeperProcess>? resumed = null;
+        headless.LinkLost = ended => resumed = ended;
+        const string probed = AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Probe;
+        string[] only = [probed];
+
+        var stop = headless.SuspendForUpdateAsync();
+        await Until(() => idle.Channel.Sent.Count == 1 && busy.Channel.Sent.Count == 1 && other.Channel.Sent.Count == 1);
+        Answer(idle, true, probe: true);
+        Answer(busy, false, probe: true);
+        Answer(other, true, probe: true);
+        var refused = await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        Assert.Contains($"headless session {busy.Session[..8]} found turn ? open", refused.Message);
+        foreach (var k in new[] { idle, busy, other }) { Assert.Equal(only, k.Channel.Sent); }
+        Assert.Equal((true, true, true), (Store()!.Launch(idle.Key)!.Registered, Store()!.Launch(busy.Key)!.Registered, Store()!.Launch(other.Key)!.Registered));
+        Assert.Null(resumed);
+
+        foreach (var k in new[] { idle, busy, other }) { k.Channel.Sent.Clear(); }
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => idle.Channel.Sent.Count == 1 && busy.Channel.Sent.Count == 1 && other.Channel.Sent.Count == 1);
+        foreach (var k in new[] { idle, busy, other }) { Answer(k, true, probe: true); }
+        await Until(() => idle.Channel.Sent.Count == 2 && busy.Channel.Sent.Count == 2 && other.Channel.Sent.Count == 2);
+        foreach (var k in new[] { idle, busy, other }) { Answer(k, true, probe: false); }
+        var suspension = (await stop)!;
+        Assert.True(suspension.Complete);
+        string[] both = [probed, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Event];
+        Assert.Equal(both, busy.Channel.Sent);
+        Assert.True(Store()!.Launch(busy.Key)!.Suspended);
+    }
+
     // #9796 review: only an answered turn-open gives a session back. A keeper that never answers may be ending, so it stays suspended and
     // the stop is incomplete (resumed once it exits). The keepers left suspended, ending or with their link lost, are resumed in one recovery.
     [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]

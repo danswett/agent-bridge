@@ -52,4 +52,9 @@ public sealed record ManageComposition(ManageService Manage, LifecycleCoordinato
 }
 
 public sealed record UpdateNowParts(ManageService Manage, LifecycleCoordinator Lifecycle, RemoteRestartEligibility Eligibility, OtherProfileHosts OtherHosts,
-    ISessionSource Sessions, string Folder);
+    ISessionSource Sessions, string Folder)
+{
+    // #10759: why the update's stop would refuse now for the host's headless sessions (HeadlessLauncher.UpdateBlockerAsync), or null; asked
+    // before a departure commits, since a committed departure is never given back. Null where the host runs none.
+    public Func<CancellationToken, Task<string?>>? HeadlessBlocker { get; init; }
+}
