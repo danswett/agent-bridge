@@ -1255,7 +1255,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
                 ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends, probe: true)), DateTimeOffset.UtcNow));
         }
         void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, bool probe, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
-            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn, probe))));
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn, probe ? k.Channel.Probes[^1] : null))));
         IReadOnlyList<KeeperProcess>? resumed = null;
         headless.LinkLost = ended => resumed = ended;
         const string probed = AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Probe;
@@ -1306,7 +1306,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         {
             if (other.Channel.Sent.Count <= answered) { continue; }
             var probe = other.Channel.Sent[answered++] == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Probe;
-            headless.Channels.EndResult(other.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(other.Key, true, null, probe)));
+            headless.Channels.EndResult(other.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(other.Key, true, null, probe ? other.Channel.Probes[^1] : null)));
         }
         var refused = await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
         Assert.Contains($"headless session {gone.Session[..8]} lost its link to the host", refused.Message);
@@ -1341,7 +1341,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
                 if (k.Channel.Sent.Count <= n) { continue; }
                 answered[k.Key] = n + 1;
                 var probe = k.Channel.Sent[n] == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Probe;
-                headless.Channels.EndResult(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, true, null, probe)));
+                headless.Channels.EndResult(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, true, null, probe ? k.Channel.Probes[^1] : null)));
             }
         }
         var refused = await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
@@ -1349,6 +1349,31 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Empty(early.Channel.Sent);
         Assert.Empty(late.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(early.Key)!.Registered, Store()!.Launch(late.Key)!.Registered));
+    }
+
+    // #10759 review: a keeper a refused update held and carried for its retry is suspended, not registered, yet the retry's stop takes it:
+    // the Update now check asks it too, leaving the hold as it is.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task The_update_check_asks_a_keeper_a_refused_update_carried()
+    {
+        var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
+        var headless = Open(clock: () => now);
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        Assert.NotNull(headless.Channels.Report(idle.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(idle.Key, null,
+            ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends, probe: true)), now));
+        var turn = Turn(busy.Session);
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(3));
+        await Until(() => Store()!.Launch(idle.Key)!.Suspended);
+        now = now.AddMinutes(3);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => waiting);
+        Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+
+        var check = headless.UpdateBlockerAsync();
+        await Until(() => idle.Channel.Probes.Count == 1);
+        Assert.NotNull(headless.Channels.EndResult(idle.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+            AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(idle.Key, false, "t4", idle.Channel.Probes[0]))));
+        Assert.Equal($"headless session {idle.Session[..8]} found turn t4 open", await check);
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
     }
 
     // #10759 review: an Update now's check before its departure counts a keeper an earlier attempt suspended and still running (the stop is

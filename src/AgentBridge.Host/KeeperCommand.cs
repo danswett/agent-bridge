@@ -163,8 +163,8 @@ public static class KeeperCommand
                         c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
                             async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c), closed: closed.Task,
                         // #10759: and answers the host's probe by the same decision, closing nothing (probe: true in each report above).
-                        probeBetween: c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.IsBetweenTurns(out var open), open),
-                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c, probe: true));
+                        probeBetween: (probe, c) => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.IsBetweenTurns(out var open), open),
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c, probe));
                     if (code == KeeperServe.TransportClosed)
                     {
                         error.WriteLine($"{KeeperServe.TransportClosedCode} keeper: the ACP transport closed with the runtime still running; the runtime was ended so the host can resume it");

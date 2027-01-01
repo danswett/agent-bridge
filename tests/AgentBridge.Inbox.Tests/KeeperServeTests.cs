@@ -47,7 +47,8 @@ public sealed class KeeperServeTests
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
         ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited, endIfBetween, closed.Task, probeBetween);
 
-    Func<CancellationToken, Task<bool>>? endIfBetween, probeBetween;
+    Func<CancellationToken, Task<bool>>? endIfBetween;
+    Func<string, CancellationToken, Task<bool>>? probeBetween;
 
     // #9148: the host's end-if-between is the keeper's to decide: a turn open (false) leaves the runtime and its drain running, and a later
     // request that finds the session between turns ends it as keeper.end does. A keeper without the decision ignores the request.
@@ -72,10 +73,10 @@ public sealed class KeeperServeTests
     [Fact]
     public async Task A_probe_found_between_turns_leaves_the_keeper_running()
     {
-        probeBetween = _ => { lock (steps) { steps.Add("probed"); } return Task.FromResult(true); };
+        probeBetween = (probe, _) => { lock (steps) { steps.Add($"probed {probe}"); } return Task.FromResult(true); };
         var serving = Serve();
-        await events.Writer.WriteAsync(KeeperEndIfBetween.Probe);
-        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("probed"); } }, TimeSpan.FromSeconds(10)));
+        await events.Writer.WriteAsync(KeeperServe.ProbeEvent("p-1"));
+        Assert.True(SpinWait.SpinUntil(() => { lock (steps) { return steps.Contains("probed p-1"); } }, TimeSpan.FromSeconds(10)));
         Assert.True(SpinWait.SpinUntil(() => { events.Writer.TryWrite(KeeperServe.Wake); Thread.Sleep(20); return Volatile.Read(ref drains) >= 2; }, TimeSpan.FromSeconds(10)));
         Assert.False(serving.IsCompleted);
         Assert.DoesNotContain("end", steps);

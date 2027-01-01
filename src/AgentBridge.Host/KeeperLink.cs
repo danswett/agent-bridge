@@ -118,9 +118,14 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
 
     async Task Pump(IClientChannel channel, CancellationToken ct)
     {
-        try { await foreach (var e in channel.Events.ReadAllAsync(ct)) { await events.Writer.WriteAsync(e.Name, ct); } }
+        try { await foreach (var e in channel.Events.ReadAllAsync(ct)) { await events.Writer.WriteAsync(Named(e), ct); } }
         catch (Exception e) when (e is IOException or ObjectDisposedException or ChannelClosedException) { }
     }
+
+    // #10759 review: the host's probe is passed on with the probe id it carries; one without an id goes on under its name alone, which is ignored.
+    static string Named(AgentBridge.Transport.ChannelEvent e) => e.Name == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Probe && e.Data.ValueKind == System.Text.Json.JsonValueKind.Object
+        && e.Data.TryGetProperty("probe", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String && Guid.TryParseExact(p.GetString(), "D", out _)
+        ? AgentBridge.Inbox.Keeper.KeeperServe.ProbeEvent(p.GetString()!) : e.Name;
 
     // True once registered (and renamed) over a new connection; false when the host refused the keeper again.
     async Task<bool> ReconnectAsync(CancellationToken ct)

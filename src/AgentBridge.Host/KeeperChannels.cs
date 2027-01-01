@@ -64,7 +64,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     readonly ConcurrentDictionary<Guid, IProtocolChannel> heard = new();
     public bool Heard(Guid request) => heard.TryGetValue(request, out var over) && channels.TryGetValue(request, out var now) && ReferenceEquals(over, now);
     internal int HeardCount => heard.Count;
-    readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, TaskCompletionSource<KeeperEndAnswer> Answer, bool Probe)> asked = new();
+    readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, TaskCompletionSource<KeeperEndAnswer> Answer, string? Probe)> asked = new();
     public TimeSpan EndAnswer { get; init; } = TimeSpan.FromSeconds(5);
 
     public void Registered(Guid request, IProtocolChannel channel) => Register(request, channel, null);
@@ -425,15 +425,18 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // keeper.end-result. Null when no keeper was reached (as EndAsync's false). No answer in time (a keeper that stops reading holds the send
     // no longer), or the connection closing first, is Unanswered: neither ending nor turn-open is inferred.
     // #10271 Q36: asked only on the connection on, if given; another connection in its place answers as a turn open.
-    public Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null) => AskAsync(request, ct, on, probe: false);
+    public Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null) => AskAsync(request, ct, on, probing: false);
 
     // #10759: asks the keeper whether its session is between turns (keeper.between-turns), as EndIfBetweenAsync asks but ending nothing:
     // Ending is true when it answered between, false with the turn it named when in a turn; null and Unanswered as there. Asked only on the
     // connection on, if given: another in its place answers as in a turn.
-    public Task<KeeperEndAnswer?> ProbeBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null) => AskAsync(request, ct, on, probe: true);
+    public Task<KeeperEndAnswer?> ProbeBetweenAsync(Guid request, CancellationToken ct, IProtocolChannel? on = null) => AskAsync(request, ct, on, probing: true);
 
-    async Task<KeeperEndAnswer?> AskAsync(Guid request, CancellationToken ct, IProtocolChannel? on, bool probe)
+    // #10759 review: each probe carries its own id ({probe}), which its answer must echo, so a late answer to an earlier probe never
+    // answers a later one.
+    async Task<KeeperEndAnswer?> AskAsync(Guid request, CancellationToken ct, IProtocolChannel? on, bool probing)
     {
+        var probe = probing ? Guid.NewGuid().ToString("D") : null;
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return null; }
         if (on is not null && !ReferenceEquals(channel, on)) { return new(false, null); }
         var answer = new TaskCompletionSource<KeeperEndAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -442,12 +445,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             using var within = CancellationTokenSource.CreateLinkedTokenSource(ct);
             within.CancelAfter(EndAnswer);
-            try { await channel.SendEventAsync(probe ? KeeperEndIfBetween.Probe : KeeperEndIfBetween.Event, null, within.Token); }
+            try { await channel.SendEventAsync(probe is not null ? KeeperEndIfBetween.Probe : KeeperEndIfBetween.Event, probe is not null ? new System.Text.Json.Nodes.JsonObject { ["probe"] = probe } : null, within.Token); }
             catch (Exception e) when (e is IOException or ObjectDisposedException) { return null; }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
             try { await Task.WhenAny(answer.Task, channel.Closed).WaitAsync(within.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
             if (!answer.Task.IsCompletedSuccessfully) { return KeeperEndAnswer.Unanswered; }
-            if (answer.Task.Result.Ending && !probe)
+            if (answer.Task.Result.Ending && probe is null)
             {
                 lock (gate) { if (channels.TryGetValue(request, out var now) && ReferenceEquals(now, channel)) { ending[request] = channel; } }
             }
@@ -457,24 +460,26 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     }
 
     // #9148: the keeper's keeper.end-result, taken only over its own registered connection while an end-if-between is asked there.
-    // #10759: or a probe: between and in-turn answer only a probe, ending and turn-open only an end-if-between.
+    // #10759: or a probe: between and in-turn, with the probe's id, answer only that probe; ending and turn-open only an end-if-between.
     public object EndResult(IProtocolChannel channel, JsonElement data)
     {
-        JsonElement t = default;
+        JsonElement t = default, p = default;
         if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || !data.TryGetProperty("result", out var v) || v.ValueKind != JsonValueKind.String
             || v.GetString() is not (KeeperEndIfBetween.Ending or KeeperEndIfBetween.TurnOpen or KeeperEndIfBetween.Between or KeeperEndIfBetween.InTurn)
             || data.TryGetProperty("turn", out t) && (t.ValueKind != JsonValueKind.String || t.GetString() is { Length: 0 or > 64 }
-                || v.GetString() is KeeperEndIfBetween.Ending or KeeperEndIfBetween.Between))
+                || v.GetString() is KeeperEndIfBetween.Ending or KeeperEndIfBetween.Between)
+            || data.TryGetProperty("probe", out p) != (v.GetString() is KeeperEndIfBetween.Between or KeeperEndIfBetween.InTurn)
+            || p.ValueKind != JsonValueKind.Undefined && (p.ValueKind != JsonValueKind.String || !Guid.TryParseExact(p.GetString(), "D", out _)))
         {
-            return Refused("bad-argument", "keeper.end-result needs a request, a result (ending or turn-open; between or in-turn) and, with turn-open or in-turn, an optional turn");
+            return Refused("bad-argument", "keeper.end-result needs a request, a result (ending or turn-open; between or in-turn, with the probe's id) and, with turn-open or in-turn, an optional turn");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
         var yes = v.GetString() is KeeperEndIfBetween.Ending or KeeperEndIfBetween.Between;
         if (!asked.TryGetValue(request, out var waiting) || !ReferenceEquals(waiting.Channel, channel)
-            || waiting.Probe != (v.GetString() is KeeperEndIfBetween.Between or KeeperEndIfBetween.InTurn)
+            || waiting.Probe != (p.ValueKind == JsonValueKind.String ? p.GetString() : null)
             || !waiting.Answer.TrySetResult(new(yes, t.ValueKind == JsonValueKind.String ? t.GetString() : null)))
         { return Refused("unexpected", "no end-if-between or probe is waiting for that answer on this connection"); }
         return new { result = "taken" };

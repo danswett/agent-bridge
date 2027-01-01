@@ -1268,7 +1268,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
             var (linked, probing) = Channels.Snapshot();
             if (StillAwaited([]).Count is > 0 and var earlier) { return $"{earlier} headless keeper(s) an earlier attempt suspended have not exited"; }
             var keepers = Connected(current, linked).Select(k => (Request: k.Key, Session: current.Launch(k.Key)?.Session)).Where(k => k.Session is not null)
-                .Select(k => (k.Request, Session: k.Session!)).ToList();
+                .Select(k => (k.Request, Session: k.Session!))
+                // #10759 review: and the keepers an update holds (carried after a refused try, or held now), still suspended under that hold:
+                // the stop takes them, so they are checked too; the holds are left as they are.
+                .Concat(holding.Values.Select(h => h.Hold).Where(h => current.Launch(h.Request) is { Suspended: true }).Select(h => (h.Request, h.Session)))
+                .DistinctBy(k => k.Request).ToList();
             var now = clock();
             if (keepers.FirstOrDefault(k => current.TurnInFlight(k.Session) || Channels.TurnOf(k.Session, now) is not null) is { Session: { } busy })
             {
