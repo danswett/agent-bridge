@@ -598,12 +598,13 @@ the same function and hourly limiter as every other refused stop, and is `audit-
 subject stated beside the envelope, as for an ungranted launch, and the receiver believes it only when it hashes to the signed subject digest for this
 account and the authenticated peer. The target then ends by its own record under the same rule as a local agent's end (owner, Dec 15): any session
 whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. A session the target lists, or a launch there
-bound, whose process is gone (a listed row with none bound or its bound process proven exited, by pid and, when read, start, even before discovery's next
-pass; an unlisted one whose every launch-recorded process, pid and start, is proven exited, so a running `-p` one-shot, bound but never listed, is still
-refused; never while a recovery holds its tree) once its discovery is whole, is ended as already gone (owner decision Dec 31, 2026,
+bound, whose process is gone (its bound process, if listed, proven exited by pid and, when read, start, even before discovery's next pass; and every
+process a launch there recorded for it proven exited by pid and start, so a running `-p` one-shot, bound but never listed, is still refused; never while a
+recovery holds its tree) once its discovery is whole, is ended as already gone (owner decision Dec 31, 2026,
 14:47 PT; [#10751](https://github.com/danswett/agent-bridge/issues/10751)): an intent and an `ended` terminal are audited as for any end, nothing is typed or
 terminated, the row leaves the target's session list and so its roster publication, and the receipt is a plain `ended` (the host log says `ended
-already-gone`). Before, every end of such a row was refused `scope` (`no-process`), so a dead session stayed listed. An id the target never knew is refused
+already-gone`). The decision is taken again after a fresh discovery pass (a console resume since then is bound and refuses) and under the launch records'
+lock, so no launch or resume of the session is prepared or bound between the check and the row's removal (#10752 review). Before, every end of such a row was refused `scope` (`no-process`), so a dead session stayed listed. An id the target never knew is refused
 `target-not-found`; its own session (`self`) and a discovery hold still refuse `scope`. No Chief attestation is sent (`chiefOverride` is dropped by the sender), there being no standing to override. The source keeps its own `agents.restrictions`, as a local end does: while they are on (or unreadable) only a depth-0 `read+reply+launch` caller, adopted or not (#10155), may send one, checked before and after signing. An `ended` receipt counts only when it names the session asked for; otherwise the end is `unconfirmed`. Only rejects are rate-capped, the stop path's grantless refusals included (a peer past the cap is refused `policy`); an end that goes ahead spends nothing. Exactly one shared receiver instance is
 wired, reachable from the relay channel only.
 

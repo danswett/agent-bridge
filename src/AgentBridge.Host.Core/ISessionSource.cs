@@ -152,8 +152,9 @@ public interface ISessionSource : IAsyncDisposable
     SessionProcess? ProcessOf(string id) => null;
 
     // #10751: an end by the record proved this session's process gone (gone: the process it was bound to, if any), so its row
-    // leaves the list, and the fleet roster, now. False while it is bound to any other process: a pass found it running again.
-    Task<bool> ForgetGoneAsync(string id, SessionProcess? gone) => Task.FromResult(Get(id) is null);
+    // leaves the list, and the fleet roster, now. False while it is bound to any other process: a pass found it running again. commit is
+    // given the removal and runs it only if the caller's own evidence still holds; its answer is the result.
+    Task<bool> ForgetGoneAsync(string id, SessionProcess? gone, Func<Action, bool> commit) => Task.FromResult(Get(id) is null && commit(() => { }));
 
     // Convert to headless: why a Copilot runtime other than console (grown with its relaunch wrapper or child) may hold session id, read
     // afresh from every lock and command line rather than from the one process discovery shows; null when none does. A source that cannot

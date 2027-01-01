@@ -378,6 +378,13 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // #10752 review: act is given Recorded(session) and runs under this record's lock, so no launch or resume of the session can be
+    // prepared or bound between its check and what it does.
+    public bool WhileRecorded(string session, Func<IReadOnlyList<SessionProcess>?, bool> act)
+    {
+        lock (gate) { return act(Recorded(session)); }
+    }
+
     // Route refusal keeps any fleet marker; mixed history never grants fleet authority.
     public bool HasFleetLaunchProvenance(string session)
     {

@@ -1515,6 +1515,43 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.True(credentials.LaunchGate.SessionEnded(id));
     }
+    // #10752 review: a resume that binds a new process between Gone()'s check and the row's removal is seen under the launch records' lock,
+    // so the end is refused and the resumed session's launch slot kept.
+    [Fact]
+    public async Task A_resume_bound_while_the_end_waits_for_discovery_is_not_ended_as_gone()
+    {
+        LaunchService? launcher = null;
+        _ = Recorded("grant", launched: l => launcher = l);
+        source.Sessions = [];
+        source.Binding = _ => null;
+        control.Exited = true;
+        control.Running.Add(800);
+        Assert.True(credentials.LaunchGate.CheckLaunch("origin", "resume", new('a', 64)).Allowed);
+        credentials.LaunchGate.LaunchStarted("origin", "resume", id);
+        source.BeforeForget = () =>
+        {
+            var resume = Guid.NewGuid();
+            launcher!.Provenance.Preparing(resume, id, "fleet");
+            launcher.Provenance.Bound(resume, id, new(800, started));
+        };
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, launcher: launcher, logs: logs));
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal([$"fleet end {id[..8]}: refused scope (process-changed)"], logs);
+        Assert.True(credentials.LaunchGate.SessionEnded(id));
+    }
+    // #10752 review (Q43 P2-1): a listed row is gone only when every process a launch here recorded for it has exited too, as an unlisted one.
+    [Fact]
+    public async Task A_listed_session_whose_recorded_process_still_runs_is_not_ended_as_gone()
+    {
+        var handler = Recorded("grant");
+        source.Binding = _ => new(701, started);
+        control.Exited = true;
+        control.Running.Add(700);
+        var receipt = await EndByRecord(handler);
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Single(source.Snapshot());
+    }
     // #10752 review: a listed session whose bound process (pid and start) has exited before discovery's next pass is ended as already gone
     // rather than sent to the stopper, which refused it as stale and kept the row.
     [Fact]
@@ -1546,7 +1583,8 @@ public sealed partial class FleetStopTests : IDisposable
     void Hung(AttentionKind kind = AttentionKind.NotResponding) => source.Sessions[0] = source.Sessions[0] with
     { Status = SessionStatus.Working, Attention = new Attention { Kind = kind, Since = started, Agent = AgentKind.Copilot } };
     string ProvenancePath => Path.Combine(f.Root, "recovery-provenance.json");
-    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false, StopService? stopper = null, bool recoveryHeld = false)
+    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false, StopService? stopper = null, bool recoveryHeld = false,
+        Action<LaunchService>? launched = null)
     {
         var record = new LaunchProvenance(ProvenancePath, _ => { });
         var request = launch;
@@ -1561,6 +1599,7 @@ public sealed partial class FleetStopTests : IDisposable
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
             new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ProvenancePath });
         launcher.RegistryMetadataCommitted += committed;
+        launched?.Invoke(launcher);
         return Provenance((_, _) => false, launcher: launcher, auditFailure: auditFailure, stopper: stopper);
     }
     [Theory]
@@ -2046,11 +2085,12 @@ public sealed partial class FleetStopTests : IDisposable
         readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> ending = new();
         public DiscoveryHeld? Held { get; set; }
         public SessionProcess? ProcessOf(string id) => Binding(id);
-        public Task<bool> ForgetGoneAsync(string id, SessionProcess? gone)
+        public Action? BeforeForget;
+        public Task<bool> ForgetGoneAsync(string id, SessionProcess? gone, Func<Action, bool> commit)
         {
+            BeforeForget?.Invoke();
             if (Binding(id) != gone) { return Task.FromResult(false); }
-            Sessions.RemoveAll(s => s.Id == id);
-            return Task.FromResult(true);
+            return Task.FromResult(commit(() => Sessions.RemoveAll(s => s.Id == id)));
         }
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
