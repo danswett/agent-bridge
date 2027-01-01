@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Inbox.Contract;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -88,12 +89,41 @@ public sealed class ChiefWakeTests : IDisposable
         var wake = Wake();
         await Pass(wake, 15);
         await Pass(wake, 15);
-        await Pass(wake, 15);
         Assert.Single(sent);
-        ReadAll();
+        // Left unread past one interval, a wake holds nothing back: a stuck receipt costs at most one wake.
         await Pass(wake, 15);
         Assert.Equal(2, sent.Count);
-        Assert.Equal(2, log.Count);
+        ReadAll();
+        await Pass(wake, 15);
+        Assert.Equal(3, sent.Count);
+        Assert.Equal(3, log.Count);
+    }
+
+    [Fact]
+    public void A_settled_steer_wake_is_not_unread()
+    {
+        Assert.False(ChiefWake.HostMailPending(true, () => new(ReceiptState.ProviderAdmitted, false, Receipt.SteerSettled), () => null));
+        Assert.False(ChiefWake.HostMailPending(true, () => new(ReceiptState.ProviderAdmitted, false, Receipt.RuntimeGone), () => null));
+        Assert.False(ChiefWake.HostMailPending(true, () => null, () => null));
+        Assert.True(ChiefWake.HostMailPending(true, () => new(ReceiptState.ProviderAdmitted), () => null));
+        Assert.True(ChiefWake.HostMailPending(true, () => new(ReceiptState.Queued), () => null));
+        Assert.Null(ChiefWake.HostMailPending(true, null, () => null));
+        Assert.True(ChiefWake.HostMailPending(false, null, () => new(DeliveryOfferState.Queued)));
+        Assert.False(ChiefWake.HostMailPending(false, null, () => new(DeliveryOfferState.Delivered)));
+    }
+
+    [Fact]
+    public async Task A_wake_whose_state_cannot_be_told_does_not_stop_the_next()
+    {
+        Seat(Chief);
+        var wake = Wake();
+        wake.Pending = (_, _) => throw new IOException("the inbox is busy");
+        await Pass(wake, 15);
+        await Pass(wake, 15);
+        wake.Pending = (_, _) => null;
+        await Pass(wake, 15);
+        Assert.Equal(3, sent.Count);
+        Assert.Single(log, l => l.Contains("cannot be told", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -104,18 +134,37 @@ public sealed class ChiefWakeTests : IDisposable
         Assert.Empty(set.AgentsProblems);
         Assert.Equal(15, set.Agents.ChiefWake);
         Assert.Empty(HostSettings.Parse("""{ "agents": { "enabled": true, "chiefWake": 0 } }""", "config.json").Settings.AgentsProblems);
-        foreach (var bad in new[] { "4", "121", "\"15\"", "7.5" })
-        {
-            var s = HostSettings.Parse("{ \"agents\": { \"enabled\": true, \"chiefWake\": " + bad + " } }", "config.json").Settings;
-            Assert.Contains(s.AgentsProblems, p => p.Contains("agents.chiefWake", StringComparison.Ordinal));
-            Assert.Equal(0, s.Agents.ChiefWake);
-        }
         Seat(Chief);
         minutes = 0;
         var wake = Wake();
         await Pass(wake, 120);
         Assert.Empty(sent);
-        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.chiefWake", "15"], folder, TextWriter.Null, TextWriter.Null));
+        var said = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.chiefWake", "15"], folder, said, TextWriter.Null));
+        Assert.Contains("within a minute; no restart", said.ToString());
         Assert.Equal(15, HostSettings.Load(folder).Settings.Agents.ChiefWake);
+    }
+
+    [Fact]
+    public async Task A_bad_chief_wake_turns_only_the_wake_off_and_is_said()
+    {
+        foreach (var bad in new[] { "4", "121", "\"15\"", "7.5" })
+        {
+            var s = HostSettings.Parse("{ \"agents\": { \"enabled\": true, \"chiefWake\": " + bad + " } }", "config.json").Settings;
+            Assert.Empty(s.AgentsProblems);
+            Assert.Empty(s.SectionProblems);
+            Assert.True(s.Agents.Enabled && s.Agents.LaunchEnabled);
+            Assert.Equal(0, s.Agents.ChiefWake);
+            Assert.Contains("agents.chiefWake", s.Agents.ChiefWakeProblem);
+        }
+        Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.chiefWake", "4"], folder, TextWriter.Null, TextWriter.Null));
+        Seat(Chief);
+        var wake = Wake();
+        wake.Problem = () => "agents.chiefWake is not 0 or a whole number from 5 to 120; the Chief wake is off";
+        minutes = 0;
+        await Pass(wake, 15);
+        await Pass(wake, 15);
+        Assert.Empty(sent);
+        Assert.Single(log, l => l.Contains("agents.chiefWake", StringComparison.Ordinal));
     }
 }

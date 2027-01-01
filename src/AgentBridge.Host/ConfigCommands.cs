@@ -117,7 +117,7 @@ public static class ConfigCommands
         output.WriteLine(File.Exists(path) ? File.ReadAllText(path) : "(no file: every setting is its default, and no workspace is approved)");
         var (settings, problem) = HostSettings.Load(Path.GetDirectoryName(path)!);
         if (problem is not null) { output.WriteLine(problem); }
-        foreach (var p in settings.SectionProblems.Concat(settings.Launch.RetentionWarnings)) { output.WriteLine(p); }
+        foreach (var p in settings.SectionProblems.Concat(settings.Launch.RetentionWarnings).Concat(settings.Agents.ChiefWakeProblem is { } wake ? [wake] : [])) { output.WriteLine(p); }
         output.WriteLine(settings.LoadStatus);
         return 0;
     }
@@ -208,7 +208,8 @@ public static class ConfigCommands
         output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
             : key is "agents.headless.copilot" or "agents.headless.claude" or "agents.headless.forms" ? " It applies from the next launch; no restart is needed."
             : key == "agents.headless.cancelStuckTurns" ? " It applies from the host's next check; no restart is needed."
-            : key == "agents.roster.shareMetadata" ? " It applies from the next roster publish; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
+            : key == "agents.roster.shareMetadata" ? " It applies from the next roster publish; no restart is needed."
+            : key == "agents.chiefWake" ? " It takes effect within a minute; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
     }
 
@@ -243,7 +244,7 @@ public static class ConfigCommands
         var already = key is not null && File.Exists(path) ? Retention(File.ReadAllText(path)) : [];
         kept = settings.Launch.RetentionWarnings
             .Where(w => already.Contains(w) && !w.StartsWith(key + " ", StringComparison.Ordinal)).ToList();
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).Concat(settings.Agents.ChiefWakeProblem is { } wake ? [wake] : []).ToList();
         if (problems.Count == 0) { return text; }
         error.WriteLine("Not written: " + string.Join("; ", problems));
         return null;

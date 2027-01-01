@@ -937,16 +937,15 @@ async Task<int> ServeAsync(HostHandover handover)
         return laneComposition.Offer(request, to, hostSender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
     }
     compactionCap.Send = (to, text) => HostMailAsync(to, Guid.NewGuid(), text);
-    // S59: host mail still waiting for its session to take it: queued in its inbox (not yet ingested), or held in the lane.
-    bool HostMailPending(string to, Guid request)
+    // S59: host mail still waiting for its session to take it (ChiefWake.HostMailPending); null when that cannot be told.
+    bool? HostMailPending(string to, Guid request)
     {
         try
         {
-            return Owned(to)
-                ? hostInbox.OrCreate()?.Outcome(request)?.Receipt.State is AgentBridge.Inbox.Contract.ReceiptState.Queued or AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted
-                : laneComposition?.Status(request, to, hostSender)?.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued;
+            return ChiefWake.HostMailPending(Owned(to), hostInbox.OrCreate() is { } store ? () => store.Outcome(request)?.Receipt : null,
+                () => laneComposition?.Status(request, to, hostSender));
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { return true; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     source.MailboxStuck = laneComposition is null ? null : laneComposition.ReadStuck;
@@ -1258,6 +1257,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var chiefWake = new ChiefWake(TimeProvider.System, Log)
     {
         Minutes = () => HostSettings.Load(identity.Folder).Settings.Agents.ChiefWake,
+        Problem = () => HostSettings.Load(identity.Folder).Settings.Agents.ChiefWakeProblem,
         Holder = () => ChiefWake.Seated(identity.Folder, HostSettings.Load(identity.Folder) is ({ } wakeSettings, null) ? wakeSettings.Agents.ChiefRole : null, service.SeatLive),
         Send = HostMailAsync,
         Pending = HostMailPending,
