@@ -32,6 +32,27 @@ public class SourceTests
         Assert.Empty(source.Snapshot());
     }
 
+    // #10752 review: a hold a pass started while the end waited for it leaves discovery incomplete, so nothing is accepted as gone then,
+    // not even a row the pass did not list; nor before the first pass has read anything.
+    [Fact]
+    public async Task A_dead_session_is_not_forgotten_while_discovery_is_held_or_unread()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0);
+        await using var source = f.Source();
+        Assert.False(await source.ForgetGoneAsync(Id, null));
+        await source.RefreshAsync();
+        var bound = source.ProcessOf(Id);
+        f.Processes.Unreadable(AgentKind.Copilot);
+        f.Processes.Exit(AgentKind.Copilot, 100);
+        await source.RefreshAsync();
+        Assert.NotNull(source.Held);
+        Assert.False(await source.ForgetGoneAsync(Id, bound));
+        Assert.False(await source.ForgetGoneAsync(Guid.NewGuid().ToString(), null));
+        Assert.Single(source.Snapshot());
+    }
+
     [Fact]
     public async Task Queue_deferrals_update_list_get_and_upserts_without_changing_the_delivery_guard()
     {

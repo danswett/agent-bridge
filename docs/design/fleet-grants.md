@@ -598,8 +598,9 @@ the same function and hourly limiter as every other refused stop, and is `audit-
 subject stated beside the envelope, as for an ungranted launch, and the receiver believes it only when it hashes to the signed subject digest for this
 account and the authenticated peer. The target then ends by its own record under the same rule as a local agent's end (owner, Dec 15): any session
 whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. A session the target lists, or a launch there
-bound, whose process is gone (a listed row with none bound or its bound pid proven exited; an unlisted one whose every launch-recorded process, pid and
-start, is proven exited, so a running `-p` one-shot, bound but never listed, is still refused) once its discovery is whole, is ended as already gone (owner decision Dec 31, 2026,
+bound, whose process is gone (a listed row with none bound or its bound process proven exited, by pid and, when read, start, even before discovery's next
+pass; an unlisted one whose every launch-recorded process, pid and start, is proven exited, so a running `-p` one-shot, bound but never listed, is still
+refused; never while a recovery holds its tree) once its discovery is whole, is ended as already gone (owner decision Dec 31, 2026,
 14:47 PT; [#10751](https://github.com/danswett/agent-bridge/issues/10751)): an intent and an `ended` terminal are audited as for any end, nothing is typed or
 terminated, the row leaves the target's session list and so its roster publication, and the receipt is a plain `ended` (the host log says `ended
 already-gone`). Before, every end of such a row was refused `scope` (`no-process`), so a dead session stayed listed. An id the target never knew is refused

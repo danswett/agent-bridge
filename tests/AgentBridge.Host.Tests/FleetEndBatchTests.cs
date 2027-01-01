@@ -465,6 +465,8 @@ public sealed partial class FleetStopTests
     async Task CheckIndependentTargetAsync(bool useGrant, bool batches = false)
     {
         var secondId = AddIndependentTarget();
+        // The second target's process runs on after the first one's exits (#10752: an exited one would end as already gone).
+        control.Running.Add(701);
         if (useGrant)
         {
             grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target, new(secondId, new(701, started))] };

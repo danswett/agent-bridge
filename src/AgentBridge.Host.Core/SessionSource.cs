@@ -382,6 +382,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             lock (_gate)
             {
+                // #10752 review: a pass run while this waited may have started a hold or failed; only whole discovery proves a row gone.
+                if (_held is not null || !_stopSafetyReady) { return false; }
                 if (!_entries.TryGetValue(id, out var e)) { return true; }
                 if (e.Tracker.Discovered is var d && (d.ProcessId != gone?.Id || d.ProcessStartedAt != gone?.StartedAt)) { return false; }
             }

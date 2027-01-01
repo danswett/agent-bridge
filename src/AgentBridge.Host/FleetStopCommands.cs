@@ -309,13 +309,19 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             // No grant (owner, Dec 15, Phase 1): any agent of this account ends any session here whose process the host knows; no launch
             // record, role, workspace, standing or provenance is asked for. Only a working (mid-turn) session is refused, unless forced; a hung or
             // errored one (StopService.Recoverable) is not mid-turn, and is recovered as before.
+            // A process proven exited, or whose pid is now another process's (its start read and different).
+            bool Ended(SessionProcess p) => (inspect ?? FleetGrantLaunch.Observe)(p.Id) is var seen && (seen.Status == GrantProcessStatus.Exited
+                || p.StartedAt is { } at && seen is { Status: GrantProcessStatus.Live, Instance: { } now } && !SessionProcess.SameStart(at.UtcTicks, now.StartedAt.UtcTicks));
             string? ByRecord(bool rootExited = false)
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
                 // #10751: once discovery is whole, a session this host knows but runs no process for is ended as already gone (only
-                // before a live process was bound: one that exits under the stop is the stop's to prove).
-                if (found is null && target is null && source.Held is null) { return Gone(); }
+                // before a live process was bound: one that exits under the stop is the stop's to prove). #10752 review: so is one whose
+                // bound process (pid and start) has exited before the next pass, unless a recovery holds its tree (the stop recovers that).
+                if (target is null && source.Held is null && (found is null
+                    || Ended(new(found.ProcessInstance.Pid, found.ProcessInstance.StartedAt)) && sessions.Recorded(selected) is not null))
+                { return Gone(); }
                 // #9129: a discovery hold (an unrecognised process somewhere on this machine) refuses only a target the host cannot place;
                 // one whose process the host knows is ended as a person's end is, StopService checking its process again before dispatch.
                 if (found is null) { return Scope(source.Held is not null ? "discovery-held" : "no-process"); }
@@ -329,27 +335,23 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             // #10751 (owner, Dec 31): a session this host lists, or a launch here bound, whose process is gone is ended as already gone, so a
             // dead row can be cleared by any agent; an id the host never knew is still refused. The process it was bound to must be proven
-            // exited: a listed row's by its pid (its start unread), an unlisted one's every recorded process by pid and start (a running -p
-            // one-shot is bound but never listed, review of #10752). Placed() is not asked: nothing is typed or terminated here, and the owner
-            // wants no extra restriction on ending.
+            // exited: a listed row's by its pid (and start, when read), an unlisted one's every recorded process by pid and start (a running -p
+            // one-shot is bound but never listed, review of #10752), and no recovery may hold its tree. Placed() is not asked: nothing is typed
+            // or terminated here, and the owner wants no extra restriction on ending.
             string? Gone()
             {
                 if (string.Equals(selected, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
                 if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
-                var observe = inspect ?? FleetGrantLaunch.Observe;
-                // Exited, or its pid now another process's (a different start).
-                bool Ended(SessionProcess p) => p.StartedAt is { } at && observe(p.Id) is var seen && (seen.Status == GrantProcessStatus.Exited
-                    || seen is { Status: GrantProcessStatus.Live, Instance: { } now } && !SessionProcess.SameStart(at.UtcTicks, now.StartedAt.UtcTicks));
                 var bound = source.ProcessOf(selected);
+                var recorded = sessions.Recorded(selected);
                 if (source.Get(selected) is not null)
                 {
-                    if (bound is not null && observe(bound.Id).Status != GrantProcessStatus.Exited) { return Scope("no-process"); }
+                    if (recorded is null || bound is not null && !Ended(bound)) { return Scope("no-process"); }
                 }
                 else
                 {
-                    var recorded = sessions.Recorded(selected);
                     if (recorded is { Count: 0 }) { return "target-not-found"; }
-                    if (recorded is null || !recorded.All(Ended)) { return Scope("no-process"); }
+                    if (recorded is null || !recorded.All(p => p.StartedAt is not null && Ended(p))) { return Scope("no-process"); }
                 }
                 if (Machine() is { } machine) { return machine; }
                 (alreadyGone, goneProcess) = (true, bound);
@@ -404,7 +406,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 {
                     var voided = audit.Append(row with { Outcome = "refused", Gate = row.Gate! with { Phase = "terminal", ReasonCode = "cancelled" } });
                     intent = null;
-                    return voided ? Receipt("refused", Scope("process-changed")) : Receipt("unconfirmed", "audit-unavailable");
+                    return voided ? Receipt("refused", Scope(source.Held is not null ? "discovery-held" : "process-changed")) : Receipt("unconfirmed", "audit-unavailable");
                 }
                 if (!audit.Append(row with { Outcome = "ended", Gate = row.Gate! with { Phase = "terminal", ReasonCode = "none" } }))
                 { return Receipt("unconfirmed", "audit-unavailable"); }

@@ -1228,7 +1228,7 @@ public sealed partial class FleetStopTests : IDisposable
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
         StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null, Func<int, ProcessAncestry>? ancestry = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)) { Ancestry = ancestry ?? ProcessChain.Read }, source, stopper ?? stops,
-        inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
+        inspect: pid => new(control.Exited && !control.Running.Contains(pid) ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         // #9506: concurrent batch rows contend for the audit lock; the slowed fixture clock keeps a slow runner from refusing audit-unavailable.
         stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = FixtureLockTiming() }, log: logs is null ? null : logs.Add)
         { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
@@ -1500,6 +1500,33 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.True(credentials.LaunchGate.SessionEnded(id));
     }
+    // #10752 review: a root that exited while its recovery tree is still held may leave children running, so an unlisted session in that
+    // state is not gone; the end is refused as before and its live launch slot kept.
+    [Fact]
+    public async Task An_unlisted_session_whose_recovery_tree_is_still_held_is_not_ended_as_gone()
+    {
+        var handler = Recorded("grant", recoveryHeld: true);
+        source.Sessions = [];
+        source.Binding = _ => null;
+        control.Exited = true;
+        Assert.True(credentials.LaunchGate.CheckLaunch("origin", "held", new('a', 64)).Allowed);
+        credentials.LaunchGate.LaunchStarted("origin", "held", id);
+        var receipt = await EndByRecord(handler);
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.True(credentials.LaunchGate.SessionEnded(id));
+    }
+    // #10752 review: a listed session whose bound process (pid and start) has exited before discovery's next pass is ended as already gone
+    // rather than sent to the stopper, which refused it as stale and kept the row.
+    [Fact]
+    public async Task A_listed_session_whose_bound_process_exited_before_the_next_pass_ends_as_already_gone()
+    {
+        control.Exited = true;
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs));
+        Assert.Equal(("ended", null, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Empty(source.Snapshot());
+        Assert.Equal([$"fleet end {id[..8]}: ended already-gone"], logs);
+    }
     [Fact]
     public async Task An_agent_still_cannot_end_its_own_session_once_its_process_is_gone()
     {
@@ -1519,7 +1546,7 @@ public sealed partial class FleetStopTests : IDisposable
     void Hung(AttentionKind kind = AttentionKind.NotResponding) => source.Sessions[0] = source.Sessions[0] with
     { Status = SessionStatus.Working, Attention = new Attention { Kind = kind, Since = started, Agent = AgentKind.Copilot } };
     string ProvenancePath => Path.Combine(f.Root, "recovery-provenance.json");
-    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false, StopService? stopper = null)
+    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false, StopService? stopper = null, bool recoveryHeld = false)
     {
         var record = new LaunchProvenance(ProvenancePath, _ => { });
         var request = launch;
@@ -1528,6 +1555,7 @@ public sealed partial class FleetStopTests : IDisposable
             record.Preparing(request, id, kind == "fleet" ? "fleet" : null, depth: kind == "person" ? 0 : record.DepthKept(id),
                 agentOrigin: kind == "grant");
             if (kind != "unfinished") { record.Bound(request, id, new(kind == "mismatch" ? 701 : 700, started)); }
+            if (recoveryHeld) { Assert.True(record.HoldRecoveryTree(id, new(700, started), true)); }
         }
         // Only provenance is exercised: no starter, locator or agent is invoked.
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
@@ -2048,6 +2076,8 @@ public sealed partial class FleetStopTests : IDisposable
     sealed class Control : IProcessControl
     {
         public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
+        // Processes still running whatever Exited says: the one shared flag stands for the first target's exit only.
+        public HashSet<int> Running = [];
         public int Terminations, Trees, Opens, Captures;
         public bool TreeExited = true, TreeComplete = true, ProvesRootExit = true;
         public Action? Before, BeforeWait, BeforeTree;

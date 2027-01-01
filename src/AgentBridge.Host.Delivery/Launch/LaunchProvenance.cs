@@ -365,14 +365,16 @@ internal sealed class LaunchProvenance
     }
 
     // #10751: the processes launches here bound this session to, whether or not they still run: none when no launch recorded it; null
-    // when that cannot be read (unavailable, or a launch of it is unfinished and bound to nothing yet).
+    // when that cannot be read (unavailable, or a launch of it is unfinished and bound to nothing yet), or while a recovery holds its tree:
+    // its root may have exited with children still running (#10752 review).
     public IReadOnlyList<SessionProcess>? Recorded(string session)
     {
         lock (gate)
         {
             try { Check(); Unfinished(session); }
             catch (InvalidOperationException) { return null; }
-            return [.. origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process is not null).Select(o => o.Process!)];
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return mine.Any(o => o.RecoveryPending) ? null : [.. mine.Where(o => o.Process is not null).Select(o => o.Process!)];
         }
     }
 
