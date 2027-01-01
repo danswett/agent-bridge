@@ -1002,11 +1002,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
                 throw new TurnsBusyException(loading,
                     $"{loading} headless session{(loading == 1 ? " is" : "s are")} still loading a resumed session", resumed: held is not null);
             }
-            // #10759 review: which keepers answer the probe, and on which connection, read with the keepers below; one whose link is lost
-            // by the probe refuses the stop rather than being left out of it.
-            var probing = Channels.Probing();
+            // #10759 review: the keepers, their connections and which answer the probe, read in one step; one missing from the probe map is
+            // never skipped (NotBetweenAsync).
+            var (linked, probing) = Channels.Snapshot();
             var earlier = StillAwaited([]);
-            var keepers = Connected(current);
+            var keepers = Connected(current, linked);
             List<KeeperHold> suspended;
             List<Guid> unlinked = [];
             if (held is null)
@@ -1226,14 +1226,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
     }
 
     // #10759: the first of these keepers that did not say, within EndSend, that it is between turns, said for the log; null when every one
-    // did. One whose link is gone cannot be asked to end either (#10759 review), so it is first; each that answers the probe (probing, read
-    // with the list) is then asked on that connection at once, and one in a turn, silent, unreached or replaced is next. None is asked to end.
+    // did. #10759 review: probing is read in one step with the list, and a keeper missing from it is never skipped: one whose link is gone
+    // since, or that says only since that it answers the probe, is first. Only one that still does not (an older keeper) is left to be asked
+    // to end as before. The rest are asked at once, each on its connection then; one in a turn, silent, unreached or replaced is next.
     async Task<string?> NotBetweenAsync(IReadOnlyList<(Guid Request, string Session)> keepers, IReadOnlyDictionary<Guid, AgentBridge.Transport.IProtocolChannel> probing,
         CancellationToken ct)
     {
         static string Named(string session) => $"headless session {session[..Math.Min(8, session.Length)]}";
-        var open = Channels.Connected();
-        if (keepers.FirstOrDefault(k => !open.Contains(k.Request)) is { Session: { } gone }) { return $"{Named(gone)} lost its link to the host"; }
+        var (open, now) = Channels.Snapshot();
+        if (keepers.FirstOrDefault(k => !probing.ContainsKey(k.Request) && (!open.Contains(k.Request) || now.ContainsKey(k.Request))) is { Session: { } late } missing)
+        {
+            return open.Contains(missing.Request) ? $"{Named(late)} said it answers the probe only after the update read its keepers" : $"{Named(late)} lost its link to the host";
+        }
         var probed = keepers.Where(k => probing.ContainsKey(k.Request)).ToList();
         if (probed.Count == 0) { return null; }
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1261,9 +1265,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         {
             if (Existing() is not { } current) { return null; }
             if (Loading(current) is > 0 and var loading) { return $"{loading} headless session(s) still loading a resumed session"; }
-            var probing = Channels.Probing();
+            var (linked, probing) = Channels.Snapshot();
             if (StillAwaited([]).Count is > 0 and var earlier) { return $"{earlier} headless keeper(s) an earlier attempt suspended have not exited"; }
-            var keepers = Connected(current).Select(k => (Request: k.Key, Session: current.Launch(k.Key)?.Session)).Where(k => k.Session is not null)
+            var keepers = Connected(current, linked).Select(k => (Request: k.Key, Session: current.Launch(k.Key)?.Session)).Where(k => k.Session is not null)
                 .Select(k => (k.Request, Session: k.Session!)).ToList();
             var now = clock();
             if (keepers.FirstOrDefault(k => current.TurnInFlight(k.Session) || Channels.TurnOf(k.Session, now) is not null) is { Session: { } busy })
@@ -1437,7 +1441,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher, ITurnWaiting
         : Channels.ReportedTurnOf(session) is { } last
             ? $"last reported a turn open since {last.Turn.Since.UtcDateTime:HH:mm:ss}Z and has since stopped confirming its state"
             : "has work in flight its keeper has not reported finished";
-    Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
+    Dictionary<Guid, string> Connected(InboxStore current) => Connected(current, Channels.Connected());
+    Dictionary<Guid, string> Connected(InboxStore current, IReadOnlyList<Guid> linked) => linked
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
 

@@ -1314,6 +1314,43 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(other.Key)!.Registered);
     }
 
+    // #10759 review: a keeper that says it answers the probe only after the update read its keepers is not skipped as an older keeper:
+    // it refuses the stop before any keeper is probed or asked to end.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_update_a_keeper_late_to_say_it_answers_the_probe_ends_no_session()
+    {
+        Action? onClock = null;
+        var calls = 0;
+        // The stop reads the clock once before it reads its keepers, then again for the late keeper's hold: the report lands in between.
+        var headless = Open(clock: () => { if (onClock is not null && ++calls == 2) { Interlocked.Exchange(ref onClock, null)?.Invoke(); } return DateTimeOffset.UtcNow; });
+        System.Text.Json.JsonElement Report(Guid key, bool probe) => System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null,
+            ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends, probe: probe));
+        var early = await Named(headless);
+        Assert.NotNull(headless.Channels.Report(early.Channel, Report(early.Key, true), DateTimeOffset.UtcNow));
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(3));
+        var late = await Named(headless);
+        Assert.NotNull(headless.Channels.Report(late.Channel, Report(late.Key, false), DateTimeOffset.UtcNow));
+        onClock = () => headless.Channels.Report(late.Channel, Report(late.Key, true), DateTimeOffset.UtcNow);
+
+        var stop = headless.SuspendForUpdateAsync(held);
+        for (var answered = new Dictionary<Guid, int>(); !stop.IsCompleted; await Task.Delay(10))
+        {
+            foreach (var k in new[] { early, late })
+            {
+                var n = answered.GetValueOrDefault(k.Key);
+                if (k.Channel.Sent.Count <= n) { continue; }
+                answered[k.Key] = n + 1;
+                var probe = k.Channel.Sent[n] == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Probe;
+                headless.Channels.EndResult(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, true, null, probe)));
+            }
+        }
+        var refused = await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        Assert.Contains($"headless session {late.Session[..8]} said it answers the probe only after the update read its keepers", refused.Message);
+        Assert.Empty(early.Channel.Sent);
+        Assert.Empty(late.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(early.Key)!.Registered, Store()!.Launch(late.Key)!.Registered));
+    }
+
     // #10759 review: an Update now's check before its departure counts a keeper an earlier attempt suspended and still running (the stop is
     // not complete while it is), and throws the caller's cancellation rather than saying a probed keeper was silent.
     [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
