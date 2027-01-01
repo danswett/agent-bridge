@@ -1540,6 +1540,22 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal([$"fleet end {id[..8]}: refused scope (process-changed)"], logs);
         Assert.True(credentials.LaunchGate.SessionEnded(id));
     }
+    // #10752 review: the kill switch turned on while the end waits for discovery refuses it with that code; nothing reads ended, the slot is kept.
+    [Fact]
+    public async Task A_kill_switch_turned_on_while_the_end_waits_for_discovery_refuses_it()
+    {
+        var handler = Recorded("grant");
+        source.Sessions = [];
+        source.Binding = _ => null;
+        control.Exited = true;
+        Assert.True(credentials.LaunchGate.CheckLaunch("origin", "killed", new('a', 64)).Allowed);
+        credentials.LaunchGate.LaunchStarted("origin", "killed", id);
+        var settings = Path.Combine(Folder, HostSettings.FileName);
+        source.BeforeForget = () => File.WriteAllText(settings, File.ReadAllText(settings).Replace("\"agents\":{\"enabled\":true", "\"agents\":{\"enabled\":false"));
+        var receipt = await EndByRecord(handler);
+        Assert.Equal(("refused", "kill-switch", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.True(credentials.LaunchGate.SessionEnded(id));
+    }
     // #10752 review (Q43 P2-1): a listed row is gone only when every process a launch here recorded for it has exited too, as an unlisted one.
     [Fact]
     public async Task A_listed_session_whose_recorded_process_still_runs_is_not_ended_as_gone()

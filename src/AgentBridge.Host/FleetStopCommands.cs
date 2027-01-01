@@ -400,9 +400,11 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 intent = row;
                 if (!audit.Append(row)) { intent = null; return Refused("audit-unavailable"); }
                 var session = target!.Session;
+                // #10752 review: the switches and the caller's standing are read again right before the removal, as a live stop's dispatch does.
+                string? refused = null;
                 if (!await source.ForgetGoneAsync(session, goneProcess, remove => sessions.WhileRecorded(session, recorded =>
                 {
-                    if (!RecordedGone(recorded)) { return false; }
+                    if (!RecordedGone(recorded) || (refused = Machine()) is not null) { return false; }
                     remove();
                     credentials.LaunchGate.SessionEnded(session);
                     return true;
@@ -410,7 +412,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 {
                     var voided = audit.Append(row with { Outcome = "refused", Gate = row.Gate! with { Phase = "terminal", ReasonCode = "cancelled" } });
                     intent = null;
-                    return voided ? Receipt("refused", Scope(source.Held is not null ? "discovery-held" : "process-changed")) : Receipt("unconfirmed", "audit-unavailable");
+                    return voided ? Receipt("refused", refused ?? Scope(source.Held is not null ? "discovery-held" : "process-changed")) : Receipt("unconfirmed", "audit-unavailable");
                 }
                 if (!audit.Append(row with { Outcome = "ended", Gate = row.Gate! with { Phase = "terminal", ReasonCode = "none" } }))
                 { return Receipt("unconfirmed", "audit-unavailable"); }
