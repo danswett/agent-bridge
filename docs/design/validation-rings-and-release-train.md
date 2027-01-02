@@ -277,7 +277,7 @@ lane, cross-lane; coordinate with Eng and LANE-UPDATES before building.**
   `host-win-arm64`, entry point `agent-bridge-hostw.exe` and tags `host-v0.1.N`. Each is `0.1.<FAST run number>` of
   its commit; §3.4's checks, pruning, `HaltPolicy.cs:20-22` and `halts-upload.yml` work per component.
 
-**Host lifecycle owner.** Today the Host's updater (`src/AgentBridge.Host/HostUpdates.cs:23`) finds the App's install
+**Host lifecycle owner.** When this was written the Host's updater (`HostUpdates.cs`, which since #8411 only checks and installs nothing) found the App's install
 via the default locator and restarts `AgentBridge.exe --background --profile` (`:158`, `:173`); `HealHostAsync` only
 restarts installed files (`AutoUpdater.cs:855`); the App starts hostw from its own folder (`HostManager.cs:22`). Then:
 - **The Host owns automatic Host updates**, headless, as the no-restart design's U7 plans. Its locator is the Host
