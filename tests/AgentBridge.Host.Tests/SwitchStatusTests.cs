@@ -103,8 +103,6 @@ public sealed class SwitchStatusTests
     [InlineData("        return switches is null ? fence : new Released(() => { switches.Released(); fence.Dispose(); });")]
     [InlineData("switches is null ? PrepareStop : () => MeasuredStop(\"console\"),")]
     [InlineData("            () => { switches?.Closed(); stop.Cancel(); }, Log);")]
-    [InlineData("VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), () => { switches?.Closed(); stop.Cancel(); })")]
-    [InlineData("prepareStop: () => PrepareUpdateStop(null, false, \"updater\", default)));")]
     [InlineData("handingOver?.Invoke(); handover.Request(); switches?.Closed(); }, stop.Cancel, stop.Token,")]
     [InlineData("        switches?.Asked(cause is null ? \"update\" : \"restart\", cause?.ToString().ToLowerInvariant() ?? \"app-unasked\");")]
     [InlineData("        Stop = () => { switches?.Closed(); stop.Cancel(); },")]

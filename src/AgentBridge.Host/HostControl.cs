@@ -470,6 +470,9 @@ public sealed class HostControl
                 return new { result = options.EnrollCode(data.ValueKind == JsonValueKind.Object && data.TryGetProperty("code", out var code) ? code.GetString() ?? "" : "") };
             case HostOps.EnrollFinish when options.EnrollFinish is not null:
                 return new { state = await options.EnrollFinish() };
+            case AgentBridge.Local.Updates.HostUpdateOps.Proof:
+                // #8403: what this start has proved so far, a read of what is already known. Null (unknown op) with no report.
+                return Proof?.Now(onThePipe: true);
             default:
                 return null;
         }
@@ -748,6 +751,9 @@ public sealed class HostControl
     // Anything outside the ops that changes what the status says (agent-ha-bridge starting,
     // say) is announced by whoever notices it.
     public void Refresh() => Changed();
+
+    // #8403: this start's proof (ProofReport), for host.proof; null where the supervisor does not own updates.
+    internal ProofReport? Proof { get; set; }
 
     sealed class Subscriber
     {

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using AgentBridge.Local;
+using VerifiedFile = AgentBridge.Local.SlotVerification.VerifiedFile;
 
 namespace AgentBridge.App.Core;
 
@@ -406,7 +407,6 @@ public sealed class SlotPointer(string root)
     // (never inside it, where older bootstraps refuse any extra file), and a launch leases and hashes each payload file
     // once against it. It is bound to the exact receipt and package length; missing, damaged or different, the launch
     // takes the full Pin. Everything here sits in the same install root as the pointer and its receipts.
-    sealed record VerifiedFile(string Name, long Length, string Sha256);
     sealed record Verified(Target Target, long PackageLength, VerifiedFile[] Files, string[] Required);
     static readonly JsonSerializerOptions VerifiedJson = new()
     {
@@ -449,15 +449,7 @@ public sealed class SlotPointer(string root)
             using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (input.Length is <= 0 or > VerifiedLimit) { return null; }
             var verified = JsonSerializer.Deserialize<Verified>(input, VerifiedJson);
-            if (verified is not { Files: { Length: > 0 } files, Required: { } required } || verified.Target != target || verified.PackageLength <= 0
-                || required.Any(n => n is null || !SlotPayloadRules.SafeRelative(n))) { return null; }
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var f in files)
-            {
-                if (f is not { Name: not null, Sha256: not null } || f.Length < 0 || !SlotPayloadRules.SafeRelative(f.Name)
-                    || !Regex.IsMatch(f.Sha256, @"\A[0-9A-F]{64}\z") || !names.Add(f.Name)) { return null; }
-            }
-            return verified;
+            return verified is not null && verified.Target == target && SlotVerification.Usable(verified.PackageLength, verified.Files, verified.Required) ? verified : null;
         }
         catch (Exception e) when (Damaged(e) || e is JsonException) { return null; }
     }
@@ -501,52 +493,19 @@ public sealed class SlotPointer(string root)
         var directory = Path.Combine(root, target.Slot.RelativePath);
         NoLinks(directory);
         if (!Directory.Exists(directory)) { throw new InvalidDataException("Prepared slot is missing."); }
-        var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var files = verified.Files.ToDictionary(f => f.Name.Replace('/', Path.DirectorySeparatorChar), StringComparer.OrdinalIgnoreCase);
         var snapshot = new Snapshot(target, directory);
         try
         {
             var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
             NoLinks(package);
-            try
+            switch (SlotVerification.Package(package, verified.PackageLength, VerifiedFileFor(target), snapshot.Held.Add))
             {
-                var held = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
-                snapshot.Held.Add(held);
-                if (held.Length != verified.PackageLength) { throw new PackageMismatchException("Slot package changed since it was verified."); }
+                case SlotVerification.PackageSeen.Differs: throw new PackageMismatchException("Slot package changed since it was verified.");
+                case SlotVerification.PackageSeen.Lost:
+                    log?.Invoke($"stable-entry: slot {target.Slot.Version} has lost its package ({target.Package}); it starts from its kept verification and cannot be repaired until the package is back");
+                    break;
             }
-            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
-            {
-                SlotPreparation.NoLinks(VerifiedFileFor(target), custody: true);
-                log?.Invoke($"stable-entry: slot {target.Slot.Version} has lost its package ({target.Package}); it starts from its kept verification and cannot be repaired until the package is back");
-            }
-            // Preparation's checks on an existing slot (SlotPreparation.Validate), but against the kept hashes: write
-            // custody of every entry, one match per expected file, and every canonical and required path resolving.
-            var pending = new Stack<string>([directory]);
-            var count = 0;
-            while (pending.TryPop(out var folder))
-            {
-                SlotPreparation.NoLinks(folder, custody: true);
-                foreach (var path in Directory.EnumerateFileSystemEntries(folder))
-                {
-                    SlotPreparation.NoLinks(path, custody: true);
-                    var name = Path.GetRelativePath(directory, path);
-                    if (Directory.Exists(path))
-                    {
-                        if (!files.Keys.Any(n => n.StartsWith(name + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
-                        { throw new InvalidDataException($"Slot has an unexpected directory: {name}"); }
-                        pending.Push(path); continue;
-                    }
-                    if (!files.TryGetValue(name, out var expected) || !matched.Add(name) || ++count > files.Count)
-                    { throw new InvalidDataException($"Slot has an unexpected file: {name}"); }
-                    var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    snapshot.Held.Add(file);
-                    if (file.Length != expected.Length || Convert.ToHexString(SHA256.HashData(file)) != expected.Sha256)
-                    { throw new InvalidDataException($"Slot payload differs from its verified copy: {name}"); }
-                }
-            }
-            if (count != files.Count || matched.Count != files.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
-            foreach (var name in files.Keys.Concat(verified.Required.Select(n => n.Replace('/', Path.DirectorySeparatorChar))))
-            { if (!File.Exists(Path.Combine(directory, name))) { throw new InvalidDataException($"Slot canonical path is missing: {name}"); } }
+            SlotVerification.CheckFiles(directory, verified.Files, verified.Required, snapshot.Held.Add);
             return snapshot;
         }
         catch { snapshot.Dispose(); throw; }
