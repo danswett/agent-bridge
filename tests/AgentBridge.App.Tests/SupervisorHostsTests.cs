@@ -118,6 +118,25 @@ public sealed class SupervisorHostsTests : IDisposable
         File.WriteAllText(Path.Combine(folder, HostImage), "changed");
     }
 
+    // #10811: Start takes the lease Pin made and never checks the payload again. A receipt damaged after the pin would
+    // refuse a second check, so a Start that checked again would start nothing here.
+    [Fact]
+    public void A_host_is_started_from_its_pinned_folder_without_checking_it_again_and_its_lease_ends_with_it()
+    {
+        var folder = Payload();
+        var hosts = Hosts();
+        var pinned = hosts.Pin(v2);
+        Assert.NotNull(pinned);
+        File.WriteAllText(folder + ".verified.json", "{}");
+        Assert.Null(hosts.Pin(v2));
+
+        Assert.Equal(host, hosts.Start("work", v2, pinned!));
+        Assert.Equal(1, hosts.Leased);
+        Assert.True(hosts.End(42, Ticks));
+        Assert.Equal(0, hosts.Leased);
+        File.WriteAllText(Path.Combine(folder, HostImage), "changed");
+    }
+
     // UpdateSupervisor's StartHost keeps no host to ask Alive of: a host that leaves on its own is seen gone by a whole list.
     [Fact]
     public void A_started_host_missing_from_a_whole_list_has_its_payload_let_go()
