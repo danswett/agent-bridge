@@ -37,6 +37,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     const int BusyTries = 3;
     internal const string Unavailable = "inbox:unavailable";
     internal const string AppendUnknown = "inbox:append-unknown";
+    internal const string HandingOver = "host:handing-over";
+    // True once this host accepted a supervisor's hand-over (#8403): new replies, answers and held first prompts are then busy, for the next host.
+    internal Func<bool>? Leaving { get; set; }
     // Where a reply's attachments come from; null on a host that takes none (hello does not offer sessions.attach).
     internal AttachmentStore? Attachments { get; set; }
     // An attachment reply's staged files, by session and request key, for its retries: as many as MaxStaged (the oldest goes first), each for
@@ -94,6 +97,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     public Task<AnswerResult> AnswerAsync(AnswerRequest request, string? peer, CancellationToken ct)
     {
         if (readOnly() is { } off) { return Task.FromResult(new AnswerResult(AnswerOutcome.Refused, off)); }
+        if (Leaving?.Invoke() == true) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, HandingOver)); }
         if (account() is not { Length: > 0 } owner) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
         try
         {
@@ -135,6 +139,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         // Read-only refuses a reply as typed replies are refused; a held first prompt waits for it to lift instead.
         if (readOnly() is { } off) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Refused, off); }
+        // A held first prompt is new work too: it stays held (busy) rather than start a turn on a host that is leaving.
+        if (Leaving?.Invoke() == true) { return new(AnswerOutcome.Busy, HandingOver); }
         if (string.IsNullOrEmpty(owner)) { return new(AnswerOutcome.Busy, Unavailable); }
         InboxStore? store;
         try { store = inbox.OrCreate(); }

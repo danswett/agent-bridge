@@ -20,12 +20,28 @@ public sealed class DeliveryGate
     readonly List<Task> failedWorkers = [];
     Exclusion? exclusion;
     StopLease? stopping;
+    // Set by a supervisor's hand-over (#8403) and never cleared: the host is leaving, so nothing new is admitted even after
+    // its stop's wait for the fence has timed out and handed the fence back.
+    bool closedForGood;
 
     public DeliveryGate(TimeProvider? time = null) => this.time = time ?? TimeProvider.System;
 
     public enum Blocker { Typing, DeliveryInFlight, LifecycleInProgress, JournalUncertain }
 
     public void MarkJournalUncertain() { lock (state) { uncertain = true; } }
+
+    // An uncommitted quiet lease (one beginning its commit included) is revoked too, so it can no longer clear or commit
+    // a departure after the hand-over (Copilot on #8507), and its expiry cleanup runs as Expire's does, outside the lock.
+    public void CloseForGood()
+    {
+        Exclusion? revoked = null;
+        lock (state)
+        {
+            closedForGood = true;
+            if (exclusion is { Committed: false } held) { exclusion = null; revoked = held; }
+        }
+        if (revoked is not null) { _ = Task.Run(revoked.NotifyExpired); }
+    }
 
     // An injector that threw may have left its worker typing. exited completes once the worker is
     // proven gone (InjectorWorkerException); null, or a faulted task, means nobody can tell, and
@@ -82,7 +98,7 @@ public sealed class DeliveryGate
         lock (state)
         {
             Expire();
-            if (Excludes(allowExclusion) || stopping is not null) { return null; }
+            if (Excludes(allowExclusion) || stopping is not null || closedForGood) { return null; }
             deliveries++;
             return new Delivery(this);
         }
@@ -201,7 +217,7 @@ public sealed class DeliveryGate
             Expire();
             blocker = IsUncertain ? Blocker.JournalUncertain : isTyping ? Blocker.Typing
                 : deliveries > 0 || !sessions.IsEmpty ? Blocker.DeliveryInFlight : Blocker.LifecycleInProgress;
-            if (IsUncertain || isTyping || deliveries > 0 || !sessions.IsEmpty || exclusion is not null || stopping is not null) { return null; }
+            if (IsUncertain || isTyping || deliveries > 0 || !sessions.IsEmpty || exclusion is not null || stopping is not null || closedForGood) { return null; }
             return exclusion = new Exclusion(this, lifetime);
         }
     }
@@ -419,7 +435,7 @@ public sealed class DeliveryGate
         lock (state)
         {
             Expire();
-            if (exclusion is not null || stopping is not null || IsUncertain) { typing.Release(); return false; }
+            if (exclusion is not null || stopping is not null || IsUncertain || closedForGood) { typing.Release(); return false; }
             isTyping = true;
         }
         return true;

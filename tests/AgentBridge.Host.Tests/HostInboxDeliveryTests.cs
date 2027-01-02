@@ -37,6 +37,22 @@ public sealed class HostInboxDeliveryTests : IDisposable
 
     static ReplyRequest Reply(string session = "s1") => new() { Id = session, Request = Guid.NewGuid().ToString(), Text = "next" };
 
+    // Copilot on #8507: a host that accepted a supervisor's hand-over (#8403) takes no new inbox work. A reply or an answer is busy, so its
+    // sender retries it to the next host, and nothing is appended or woken; the keepers go on with the turns they already hold.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_host_handing_over_takes_no_new_reply_or_answer()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        delivery.Leaving = () => true;
+        var answer = new AnswerRequest { Id = "s1", Question = "toolu_9", Request = Guid.NewGuid().ToString(), Fields = new Dictionary<string, System.Text.Json.JsonElement>() };
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), await delivery.ReplyAsync(Reply(), "phone", default));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), await delivery.AnswerAsync(answer, "phone", default));
+        Assert.Empty(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+    }
+
     // Chief S54: mail to a headless session whose turn is still running (an ACP session takes one prompt per turn) tells its sender it is
     // held behind that turn and for how long, not merely queued; with no open turn it reads as before.
     [WindowsFact("the inbox store is DPAPI-sealed")]
