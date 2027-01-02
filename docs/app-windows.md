@@ -1552,7 +1552,7 @@ switch: host away 0.7 s (hand-over 0.4 of 3: ask->stop ?, stop->exit ?; exit->st
 
 **The host's own record.** A restart from Settings, a stop or a crash is no switch the
 supervisor makes, so the host keeps its own record of every stop and start beside the
-supervisor's: `host-switch.<profile>.host.json` and its `.history.json`
+supervisor's: `host-switch.<profile>.host.json` (dots as `~`) and its `.history.json`
 (`HostSwitch`). Whoever leaves writes it and whoever comes back completes it. Leaving:
 `asked` (who and why: `cause=` `update`, `restart`, `stop` or `unknown`, and `by=`; an ask
 while another stop holds its fence is not its cause, and a fence given back takes its ask
