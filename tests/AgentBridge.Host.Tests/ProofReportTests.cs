@@ -37,6 +37,7 @@ public sealed class ProofReportTests : IDisposable
         Headless = id => { if (throws != "keepers") { blocked?.Wait(); } return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
         KeeperSessions = () => { if (throws == "keepers") { blocked?.Wait(); throw new IOException("store"); } lock (keepers) { return [.. keepers]; } },
         Relay = () => relay, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
+        Off = call => { if (blocked is null) { call(); } else { Task.Run(call); } },
     }, m => { lock (logged) { logged.Add(m); } });
 
     // Runs the report to its end, moving the clock a look at a time; `during` runs after the fifth look.

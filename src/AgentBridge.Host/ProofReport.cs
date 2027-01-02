@@ -21,18 +21,14 @@ sealed record ProofInputs
     public required Func<IReadOnlyCollection<string>> KeeperSessions { get; init; }
     public required Func<RelayState> Relay { get; init; }
     public Func<string?> StoreFault { get; init; } = () => null;
-    public Func<(int Pid, long Started)> Self { get; init; } = () =>
-    {
-        using var self = System.Diagnostics.Process.GetCurrentProcess();
-        return (self.Id, HostStart.Of(self.StartTime));
-    };
+    public Func<(int Pid, long Started)> Self { get; init; } = () => { using var self = System.Diagnostics.Process.GetCurrentProcess(); return (self.Id, HostStart.Of(self.StartTime)); };
     public TimeProvider Time { get; init; } = TimeProvider.System;
+    // Where the two store reads run, off the look. The tests run them inline, so each has landed by the next look.
+    public Action<Action> Off { get; init; } = call => ThreadPool.QueueUserWorkItem(_ => call());
 }
 
-// #8403 (epic #8397): the host's proof that it serves, said on every start (HostProof says what each member means and
-// why #7279's report was reshaped). It runs beside the start, never in its way: nothing waits for it, it reads what the
-// host already holds, and the host never reads its own report back to decide anything.
-//
+// #8403 (epic #8397): the host's proof that it serves, said on every start (HostProof says what each member means). It runs
+// beside the start: nothing waits for it, it reads what the host already holds, and the host never reads it back.
 // It looks every Poll until the report is final: the pipe answers, a whole discovery pass has listed the sessions, and
 // every headless session's keeper has registered; or Within is over, and then whatever is still missing is said by name.
 // The relay is read at each look and never waited for. A keeper that is not back is named, not failed on: keepers come
@@ -90,20 +86,13 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 // A pass under way says nothing new: the last whole one stands.
                 var pass = serving ? (seen = host.Pass() ?? seen) : null;
                 string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
-                if (reading is { IsCompleted: true })
-                {
-                    foreach (var (id, known) in reading.IsCompletedSuccessfully ? reading.Result : []) { if (known is { } k) { kinds[id] = k; } }
-                    reading = null;
-                }
+                foreach (var (id, known) in reading is { IsCompletedSuccessfully: true } ? reading.Result : []) { if (known is { } k) { kinds[id] = k; } }
+                if (reading is { IsCompleted: true }) { reading = null; }
                 foreach (var gone in kinds.Keys.Except(ids).ToArray()) { kinds.Remove(gone); }
                 string[] unsure = [.. ids.Where(id => !kinds.ContainsKey(id))];
-                if (reading is null && unsure.Length > 0) { reading = Task.Run(() => unsure.Select(id => (id, IsHeadless(id))).ToArray(), CancellationToken.None); }
-                if (keeping is { IsCompleted: true })
-                {
-                    if (keeping.IsCompletedSuccessfully) { back = keeping.Result; }
-                    keeping = null;
-                }
-                keeping ??= Task.Run(host.KeeperSessions, CancellationToken.None);
+                if (reading is null && unsure.Length > 0) { reading = Off(() => unsure.Select(id => (id, IsHeadless(id))).ToArray()); }
+                if (keeping is { IsCompleted: true }) { back = keeping.IsCompletedSuccessfully ? keeping.Result : back; keeping = null; }
+                keeping ??= Off(host.KeeperSessions);
                 var awaited = ids.Where(id => kinds.GetValueOrDefault(id) && !back.Contains(id)).ToArray();
                 List<string> unresolved = [];
                 if (pass?.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
@@ -119,11 +108,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                     pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved);
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
                 var now = $"{final}{pipe}{serving}{proof.Reattached}{proof.Relay}{proof.Sessions}{proof.Keepers}|{string.Join('|', unresolved)}";
-                if (now != last)
-                {
-                    last = now;
-                    Volatile.Write(ref current, proof);
-                }
+                if (now != last) { last = now; Volatile.Write(ref current, proof); }
                 if (final)
                 {
                     var served = proof.ToProof();
@@ -144,6 +129,13 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
     {
         try { return host.Headless(session); }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    Task<T> Off<T>(Func<T> read)
+    {
+        var made = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Off(() => { try { made.SetResult(read()); } catch (Exception e) { made.SetException(e); } });
+        return made.Task;
     }
 
     // One bounded try: no answer in the wait, or a failure, is "not yet", and the next look tries again.
