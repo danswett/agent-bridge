@@ -480,6 +480,21 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal("""{"decision":"approve"}""", System.Text.Encoding.UTF8.GetString(sent.Fields.Payload.Span));
     }
 
+    // Q43 on #10796: a launch already answered Started, so nobody retries its first prompt; a hand-over starting before the prompt is appended
+    // must not leave it busy until the host exits. It is appended, and its keeper is not woken (it drains the inbox on its own timer).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_launchs_first_prompt_is_still_appended_by_a_host_handing_over_without_a_wake()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var launch = Guid.NewGuid();
+        delivery.Hold(launch, "hello", "phone");
+        delivery.Leaving = () => true;
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+    }
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()
