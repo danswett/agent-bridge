@@ -42,6 +42,11 @@ sealed record ProofInputs
 // back on their own clock (11 to 23 s measured), which is outside what a new host controls.
 sealed class ProofReport(ProofInputs host, Action<string> log)
 {
+    // What a proof says, apart from when: a look publishes a proof only when this changes. Each value is delimited, so no two
+    // different proofs (21 sessions and 3 keepers, 2 and 13) say the same (#10780 review).
+    internal static string Said(HostProof proof) => string.Join('\u001f', new object[] { proof.Final, proof.PipeAnswered, proof.StoresOpen,
+        proof.Reattached, proof.Relay, proof.Sessions, proof.Keepers, proof.Unresolved.Count }.Concat(proof.Unresolved));
+
     // #8403's bound: the supervisor gives a new host this long to prove itself (HostSwitcher.ProofWithin, #9510).
     public static readonly TimeSpan Within = TimeSpan.FromSeconds(20);
     static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
@@ -150,7 +155,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 var proof = new HostProof(host.Version, current.Folder, host.Profile, current.Pid, current.Started, time.GetUtcNow(), final, pipe, serving,
                     pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved);
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
-                var now = $"{final}{pipe}{serving}{proof.Reattached}{proof.Relay}{proof.Sessions}{proof.Keepers}|{string.Join('|', unresolved)}";
+                var now = Said(proof);
                 if (now != last) { last = now; Volatile.Write(ref current, proof); }
                 Write(Volatile.Read(ref current), last);
                 if (final)
