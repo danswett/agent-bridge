@@ -93,6 +93,58 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(Broken, Assert.Single(machine.AliveNow).Version);
     }
 
+    // A folder with one file and the kept verification SlotPointer.Remember writes for it; `damaged` then changes the file.
+    void Payload(VersionRef version, bool damaged)
+    {
+        var folder = Path.Combine(root, version.Folder);
+        Directory.CreateDirectory(Path.Combine(folder, "lib"));
+        var bytes = "the host"u8.ToArray();
+        File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
+        File.WriteAllText(folder + ".verified.json", $$"""
+            {"Target":{},"PackageLength":1,"Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],"Required":[]}
+            """);
+        if (damaged) { File.WriteAllText(Path.Combine(folder, "lib", "host.dll"), "the hosT"); }
+    }
+
+    // #10783: the look trusts a kept verification, so a Current damaged after it was verified, with nothing to go back to,
+    // was switched to and started again on every look and never prepared. Once its host fails to prove (counted), or is
+    // refused at its start, its payload is checked again; a payload that no longer matches loses its verification.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(bool held)
+    {
+        Payload(Works, damaged: true);
+        var machine = new FakeHostProcesses(new(Works));
+        InstallStateFile.Write(root, null, new(Works, null, null, 0, held ? [new(Works.Version, InstallState.FailedProofLimit, machine.Time.GetUtcNow())] : []));
+        (held ? machine.CannotStart : machine.ExitsAtStart).Add(Works.Version);
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+
+        Assert.IsType(held ? typeof(Step.StartHost) : typeof(Step.Switch), Look());
+        Assert.Equal(new Step.Prepare(Works), Look());
+        Assert.False(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
+    }
+
+    // Checked again, a payload that still matches keeps its verification: a host that fails for another reason is not
+    // a reason to download the release again.
+    [Fact]
+    public void A_current_whose_host_fails_but_whose_payload_still_matches_keeps_its_verification()
+    {
+        Payload(Works, damaged: false);
+        var machine = new FakeHostProcesses(new(Works));
+        InstallStateFile.Write(root, null, new(Works));
+        machine.ExitsAtStart.Add(Works.Version);
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+
+        Assert.IsType<Step.Switch>(Look());
+        Assert.IsType<Step.Switch>(Look());
+        Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
+    }
+
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()

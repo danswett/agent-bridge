@@ -82,6 +82,57 @@ public static partial class InstallStateFile
             .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)))];
     }
 
+    // #10783: a kept verification says the folder verified once, not that it still does. This checks the folder against
+    // it again, as the launcher's PinVerified does: every file it lists there, nothing else, each at its length and
+    // SHA-256. False when it does not match, or the verification is missing or cannot be used; null when the folder
+    // could not be read to tell (a file held open, say), which is no reason to drop anything.
+    internal static bool? Reverify(string root, VersionRef version)
+    {
+        var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
+        try
+        {
+            if (Bytes(folder + ".verified.json", 1 << 20, out _) is not { } bytes) { return false; }
+            var files = new Dictionary<string, (long Length, string Sha256)>(StringComparer.OrdinalIgnoreCase);
+            using (var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 }))
+            {
+                if (document.RootElement is not { ValueKind: JsonValueKind.Object } json || !json.TryGetProperty("Files", out var list)
+                    || list.ValueKind != JsonValueKind.Array) { return false; }
+                foreach (var f in list.EnumerateArray())
+                {
+                    if (f.ValueKind != JsonValueKind.Object || Text(f, "Name") is not { Length: > 0 } name || Text(f, "Sha256") is not { } sha
+                        || Number(f, "Length") is not { } length || length < 0 || name.Split('/').Any(s => s is "" or "." or ".." || s.Contains('\\') || s.Contains(':'))
+                        || !files.TryAdd(name.Replace('/', Path.DirectorySeparatorChar), (length, sha))) { return false; }
+                }
+            }
+            if (files.Count == 0 || Linked(folder) || !Directory.Exists(folder)) { return false; }
+            var matched = 0;
+            var pending = new Stack<string>([folder]);
+            while (pending.TryPop(out var directory))
+            {
+                foreach (var path in Directory.EnumerateFileSystemEntries(directory))
+                {
+                    if (Linked(path)) { return false; }
+                    if (Directory.Exists(path)) { pending.Push(path); continue; }
+                    if (!files.TryGetValue(Path.GetRelativePath(folder, path), out var expected)) { return false; }
+                    using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                    if (file.Length != expected.Length || !Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)).Equals(expected.Sha256, StringComparison.OrdinalIgnoreCase)) { return false; }
+                    matched++;
+                }
+            }
+            return matched == files.Count;
+        }
+        catch (JsonException) { return false; }
+        catch (Exception e) when (Unreadable(e)) { return null; }
+    }
+
+    // The verification Reverify found no longer matching is dropped, so the next look sees the folder as not verified
+    // and prepares it again. False when it could not be.
+    internal static bool ForgetVerification(string root, VersionRef version)
+    {
+        try { File.Delete(Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar)) + ".verified.json"); return true; }
+        catch (Exception e) when (Unreadable(e)) { return false; }
+    }
+
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
