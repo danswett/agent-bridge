@@ -48,6 +48,9 @@ public static class SupervisorContract
     public static string MutexName(string root, string? userSid = null) =>
         $@"Local\AgentBridge.Supervisor.{User(userSid)}.{Hash(userSid, Folder(root))}";
 
+    // The supervisor runs as the root's own launcher, which its sign-in task starts (SupervisorStart).
+    public const string Launcher = "agent-bridge-hostw.exe";
+
     // The status the supervisor sent, or null when it is not one: no "v" of 1 or more, or a member of a known name
     // with the wrong shape. Members it does not know are ignored, and so is a host that names no profile; a phase or
     // a state it does not know reads as Unknown, so a later supervisor's words never break an earlier app.

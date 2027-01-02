@@ -22,6 +22,16 @@ internal static class SupervisorMode
 
     internal static bool Requested(string[] args) => args is ["supervise", ..];
 
+    // A hostw serve of a supervisor-owned root brings its supervisor up too when it is down (SupervisorStart.Ensure puts its
+    // task right and runs it), so no host of that root runs without one. Never a reason not to start the host: a failure is
+    // logged. ensure: SupervisorStart's, unless a test names its own.
+    internal static void EnsureSupervisor(string payload, string[] args, Action<string> log, Func<string, string>? ensure = null)
+    {
+        if (args is not ["serve", ..] || UpdateOwner.RootOf(payload) is not { } root || !UpdateOwner.Supervisor(root)) { return; }
+        try { log((ensure ?? (r => OperatingSystem.IsWindows() ? SupervisorStart.Ensure(r) : "supervisor: not on Windows"))(root)); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"supervisor: not started: {e.Message}"); }
+    }
+
     internal static async Task<int> RunAsync(string[] args)
     {
         var folder = AppContext.BaseDirectory;

@@ -27,6 +27,9 @@ if (await StableEntryMode.RunGuardedAsync(Environment.ProcessPath, args,
 var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host");
 var profileFolder = LauncherLog.ProfileFolder(args);
 var log = LauncherLog.For(profileFolder);
+// A supervisor-owned root's supervisor is brought up by any of its hosts' starts (#8401), beside the start and never
+// delaying it; nothing on today's path.
+_ = Task.Run(() => SupervisorMode.EnsureSupervisor(AppContext.BaseDirectory, args, log));
 // #7990: held until this launcher ends, so the root startup files are never swapped while a host of this installation starts unseen.
 using var startupLock = AgentBridge.App.Core.SlotMigration.HoldForStart(AppContext.BaseDirectory, TimeSpan.FromMinutes(1), log);
 // The app's Stop (HostLauncherContract.StopMarker): no host is started again while it is there.
