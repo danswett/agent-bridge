@@ -98,6 +98,9 @@ var supervisor = new HostSupervisor
     Stopped = () => files?.Stopped() ?? false,
     ClearStopped = () => files?.ClearStoppedBefore(startedUtc),
     BeforeStart = () => files?.HoldRecord(Environment.ProcessId, startedUtc),
+    // #8398, dark until update-owner.json names the supervisor: each end of a served host, for the next one's record.
+    Exited = AgentBridge.Local.Updates.LauncherExits.For(AppContext.BaseDirectory, LauncherLog.Profile(args), files is not null, TimeProvider.System) is { } exits
+        ? exits.Exited : null,
     PassesUpRestart = stableEntry is "1" or "switch",
     ResumesSwitch = stableEntry is "switch",
 };
@@ -112,11 +115,13 @@ finally
 static class LauncherLog
 {
     // The profile's folder, or null for a name the host would refuse: the host's own rule.
-    public static string? ProfileFolder(string[] args)
+    public static string? ProfileFolder(string[] args) => Profile(args) is { } profile ? Path.Combine(AgentBridge.Transport.ProfileFolders.DefaultRoot, profile) : null;
+
+    public static string? Profile(string[] args)
     {
         var i = Array.IndexOf(args, "--profile");
         var profile = i >= 0 && i + 1 < args.Length ? args[i + 1] : "default";
-        return AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) ? Path.Combine(AgentBridge.Transport.ProfileFolders.DefaultRoot, profile) : null;
+        return AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) ? profile : null;
     }
 
     public static Action<string> For(string? profileFolder)

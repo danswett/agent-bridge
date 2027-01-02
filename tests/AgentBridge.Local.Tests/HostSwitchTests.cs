@@ -346,4 +346,60 @@ public sealed class HostSwitchTests : IDisposable
         }
         finally { never.Set(); await held.WaitAsync(Prompt); await host.Flushed; }
     }
+
+    // The launcher's sight of the host's end, as LauncherExits writes it: the mark taken now, the file written behind.
+    void Ended(int code, bool crash) => Assert.True(SwitchRecord.WriteExit(Path_, new(SwitchRecord.Now(clock, "launcher"), code, crash)));
+
+    [Fact]
+    public async Task A_crash_the_launcher_saw_is_a_departure_of_its_own_and_any_other_end_of_a_host_that_served_is_not()
+    {
+        var served = Host("served", "0.1.1");
+        served.Mark(SwitchRecord.Pipe);
+        served.Mark(SwitchRecord.Stores, 5);
+        await served.Flushed;
+        var running = File.ReadAllText(Path_);
+        After(60);
+        Ended(3, crash: false);   // a second host that found the profile taken, say
+        Assert.Equal(running, File.ReadAllText(Path_));   // the launcher never writes the host's record
+        var quiet = Host("after-a-code-3");
+        quiet.Mark(SwitchRecord.Pipe);
+        quiet.Mark(SwitchRecord.Stores, 5);
+        await quiet.Flushed;
+        Assert.Equal("unknown", quiet.View!.Entry.Cause);
+
+        After(60);
+        Ended(unchecked((int)0xE0434352), crash: true);
+        After(3);
+        var again = Host("after-a-crash");
+        After(1);
+        again.Mark(SwitchRecord.Pipe);
+        again.Mark(SwitchRecord.Stores, 5);
+        await again.Flushed;
+        Assert.Equal(("crash", "0.1.2", "0xE0434352", (TimeSpan?)TimeSpan.FromSeconds(4)),
+            (again.View!.Entry.Cause, again.View.Entry.From, again.View.Entry.Crash, SwitchRecord.Summarize(again.View.Entry).Away));
+        Assert.EndsWith(" crash=0xE0434352", again.View.Summary.Line);
+    }
+
+    [Fact]
+    public async Task A_start_that_crashed_before_it_served_keeps_the_first_departure_with_the_crash_beside_who_asked()
+    {
+        await LeftAsync("restart");
+        After(2);
+        var crashed = Host("crashed");
+        crashed.Mark(SwitchRecord.Pipe);   // its stores never opened: it never served
+        await crashed.Flushed;
+        After(1);
+        Ended(unchecked((int)0xE0434352), crash: true);
+        var stale = SwitchRecord.ReadExit(Path_);
+        After(3);
+        var back = Host("new");
+        back.Mark(SwitchRecord.Pipe);
+        back.Mark(SwitchRecord.Stores, 5);
+        await back.Flushed;
+
+        var entry = back.View!.Entry;
+        Assert.Equal(("restart", "app", "0xE0434352", (TimeSpan?)TimeSpan.FromSeconds(6)), (entry.Cause, entry.By, entry.Crash, SwitchRecord.Summarize(entry).Away));
+        // And once the next host has written its record, the same sight is older than it, and changes nothing.
+        Assert.Null(SwitchRecord.Unfinished(SwitchRecord.WithExit(SwitchRecord.Read(Path_), stale)));
+    }
 }

@@ -1568,6 +1568,17 @@ measurement's lock. The one wait is the last write before the process ends, 250 
 most; a write still queued after it is dropped, so it never lands over the next host's
 record. Nothing in the product creates a `HostSwitch` yet.
 
+**A crash.** The launcher writes what it saw as the host's process ended (exit code, and
+whether that is a crash) to a file of its own, `host-switch.<profile>.host.exit.json`, one
+write at a time in the order seen and behind the restart, never the host's record itself,
+so it can never land over one a running host is completing. The next host reads both: a
+crash of a host that had served becomes a departure of its own (`cause=crash`), one of a
+start that never served keeps the first departure, and either adds `crash=0x...` to the
+line; a sight older than the record's last mark changes nothing, and a host that found
+the profile taken (exit 3) tells nothing. Told only by a launcher
+that serves a profile (not a shadow run), and only where `update-owner.json` names the
+supervisor (`LauncherExits`).
+
 ### Releases and updates: every merge to main is a pre-release
 
 **Planned change (owner decision, Nov 23, as Eng R8b ruled; proposed, not yet built).** Main is green on build and test only.
