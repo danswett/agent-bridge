@@ -783,6 +783,12 @@ message is drawn as written (no misleading reference, and a shape they draw as i
 with a line of the command shaped as a fence (below), it shows there as answered at the machine. Nothing is typed into
 Claude: the hook prints the verdict.
 
+What the credential binds: the host takes the wait only from a live session credential, refuses one
+whose event names another session, and holds the prompt under that credential's session. So a
+hook, or anything holding that credential, can hold prompts for its own session only, and can never
+answer one: its pipe is refused like any agent's. Not stopped: a process running as this user that
+can rewrite the hook pointer or replace the host image it names already holds what the token reaches.
+
 Only an answer from a person's device through the relay settles it. One on this machine's pipe,
 from Home Assistant or from an agent is refused, and the prompt keeps waiting. The prompt is listed
 as `Allow **<tool>**?` over the command (or the tool's whole input) in a fenced block, so the
