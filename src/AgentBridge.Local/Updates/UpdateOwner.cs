@@ -10,6 +10,16 @@ public static class UpdateOwner
 {
     public const string FileName = "update-owner.json";
 
+    // The installation a payload folder belongs to: <root>\current or <root>\slots\<name>. Null for anywhere else (a
+    // build folder, say), which has no installation and so no owner but today's path. Only the path is read.
+    public static string? RootOf(string payload)
+    {
+        var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+        var parent = Path.GetDirectoryName(folder);
+        return string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+    }
+
     public static bool Supervisor(string root)
     {
         try
