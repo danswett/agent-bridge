@@ -82,6 +82,76 @@ public static partial class InstallStateFile
             .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)))];
     }
 
+    // #10783: a kept verification says the folder verified once, not that it still does. This checks it again with a
+    // launch's own checks (SlotVerification), so it refuses exactly what a launch refuses (Q43 on #10800). The target
+    // must have the shape a launch accepts (SlotLayout's copy of CheckReference) and name this folder; the record holds
+    // no pointer target to compare it with, so the package must be there too, from which a launch could repair. False
+    // when any of that would be refused; null when it could not be read to tell, which is no reason to drop anything.
+    internal static bool? Reverify(string root, VersionRef version)
+    {
+        var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
+        var verifiedFile = folder + ".verified.json";
+        var held = new List<IDisposable>();
+        try
+        {
+            SlotVerification.NoLinks(verifiedFile);
+            if (Bytes(verifiedFile, 1 << 20, out _) is not { } bytes
+                || JsonSerializer.Deserialize<KeptVerification>(new MemoryStream(bytes), KeptJson) is not { } kept
+                || !SlotVerification.Usable(kept.PackageLength, kept.Files, kept.Required)
+                || kept.Target is not { ValueKind: JsonValueKind.Object } target || SlotLayout.SlotName(target) is not { } name
+                || !Reconcile.SameFolder("slots/" + name, version.Folder) || !SlotLayout.Bound(target, name)) { return false; }
+            // One read of the pointer serves both checks: a second could name what the first did not (Q42 on #10800).
+            var pointed = SlotLayout.PointerTarget(root, name);
+            if (pointed is { } launch && !JsonElement.DeepEquals(launch, target)) { return false; }
+            SlotVerification.NoLinks(folder);
+            if (!Directory.Exists(folder)) { return false; }
+            var packagePath = Path.Combine(root, Text(target, "Package")!.Replace('/', Path.DirectorySeparatorChar));
+            SlotVerification.NoLinks(packagePath);
+            // A lost package is accepted as a launch accepts it only when the pointer's target vouches for the receipt.
+            var package = SlotVerification.Package(packagePath, kept.PackageLength, verifiedFile, held.Add);
+            if (package == SlotVerification.PackageSeen.Differs || package == SlotVerification.PackageSeen.Lost && pointed is null) { return false; }
+            SlotVerification.CheckFiles(folder, kept.Files, kept.Required, held.Add);
+            return true;
+        }
+        // A malformed target (a lone surrogate GetString cannot decode) is a mismatch, as SlotLayout.NamedEntries reads it.
+        catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException) { return false; }
+        catch (Exception e) when (Unreadable(e)) { return null; }
+        finally { held.ForEach(h => h.Dispose()); }
+    }
+
+    // SlotPointer's Verified, read as Recall reads it, with the target left as it is written.
+    sealed record KeptVerification(JsonElement Target, long PackageLength, SlotVerification.VerifiedFile[] Files, string[] Required);
+    static readonly JsonSerializerOptions KeptJson = new() { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true };
+
+    // The verification Reverify found no longer matching is dropped, so the next look sees the folder as not verified
+    // and prepares it again. False when it could not be.
+    internal static bool ForgetVerification(string root, VersionRef version)
+    {
+        try { File.Delete(Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar)) + ".verified.json"); return true; }
+        catch (Exception e) when (Unreadable(e)) { return false; }
+    }
+
+    // Which counted failure of which folder was last checked again, beside the record: a held Current whose start keeps
+    // being refused is hashed once for that failure, not on every look. Lost or damaged, it is checked once more.
+    const string RecheckedFileName = "rechecked.txt";
+
+    static string RecheckKey(VersionRef version, FailedProof failure) =>
+        $"{version.Folder} {failure.Count} {failure.LastAt.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
+    internal static bool Rechecked(string root, VersionRef version, FailedProof failure)
+    {
+        try { return Bytes(Path.Combine(root, RecheckedFileName), 1024, out _) is { } bytes && System.Text.Encoding.UTF8.GetString(bytes) == RecheckKey(version, failure); }
+        catch (Exception e) when (Unreadable(e)) { return false; }
+    }
+
+    internal static void MarkRechecked(string root, VersionRef version, FailedProof failure)
+    {
+        var path = Path.Combine(root, RecheckedFileName);
+        try { if (!Linked(path)) { File.WriteAllText(path, RecheckKey(version, failure)); } }
+        catch (Exception e) when (Unreadable(e)) { }
+    }
+
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the

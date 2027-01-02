@@ -329,38 +329,6 @@ public static class SlotPreparation
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    internal static void NoLinks(string path, bool custody = false)
-    {
-        for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
-        {
-            FileAttributes attributes;
-            try { attributes = File.GetAttributes(current); }
-            catch (FileNotFoundException) { continue; }
-            catch (DirectoryNotFoundException) { continue; }
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
-            { throw new InvalidDataException($"Slot preparation refuses reparse points: {current}"); }
-            if (!custody || !OperatingSystem.IsWindows()) continue;
-            using var identity = WindowsIdentity.GetCurrent();
-            bool Trusted(SecurityIdentifier? sid) => sid is not null && (identity.User is { } me && sid.Equals(me)
-                || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
-                || sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"); // Windows servicing owner.
-            FileSystemSecurity security = (attributes & FileAttributes.Directory) != 0
-                ? new DirectoryInfo(current).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner)
-                : new FileInfo(current).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-            var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-            if (!Trusted(descriptor.Owner) || descriptor.DiscretionaryAcl is not { } acl)
-                throw new InvalidDataException($"Slot has unsafe write custody: {current}");
-            // Ancestors may allow adding siblings, but never replacing this subtree.
-            var writes = (int)(FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
-                | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership) | 0x10000000;
-            if (current == path) writes |= (int)FileSystemRights.Write | 0x40000000;
-            foreach (GenericAce entry in acl)
-            {
-                if ((entry.AceFlags & AceFlags.InheritOnly) != 0) continue;
-                if (entry is not CommonAce ace || ace.AceQualifier == AceQualifier.AccessAllowed
-                    && (ace.AccessMask & writes) != 0 && !Trusted(ace.SecurityIdentifier))
-                    throw new InvalidDataException($"Slot has unsafe write custody: {current}");
-            }
-        }
-    }
+    // Shared with the update supervisor's re-check of a slot (#10783).
+    internal static void NoLinks(string path, bool custody = false) => AgentBridge.Local.SlotVerification.NoLinks(path, custody);
 }
