@@ -25,6 +25,18 @@ public sealed class ProofReportTests : IDisposable
 
     public void Dispose() => Directory.Delete(root, recursive: true);
 
+    // A look publishes only a proof that says something new: two proofs that say different things never read as the same.
+    [Fact]
+    public void Different_counts_or_lines_are_never_said_the_same()
+    {
+        HostProof Of(int sessions, int keepers, params string[] unresolved) => new("0.1.2", "current", "default", 4120, 1, DateTimeOffset.UnixEpoch,
+            false, true, true, true, RelayState.Connecting, sessions, keepers, unresolved);
+
+        Assert.NotEqual(ProofReport.Said(Of(21, 3)), ProofReport.Said(Of(2, 13)));
+        Assert.NotEqual(ProofReport.Said(Of(1, 1, "a|b")), ProofReport.Said(Of(1, 1, "a", "b")));
+        Assert.Equal(ProofReport.Said(Of(2, 13, "a")), ProofReport.Said(Of(2, 13, "a") with { At = DateTimeOffset.UnixEpoch.AddSeconds(5) }));
+    }
+
     string Payload => Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-" + new string('a', 64))).FullName;
 
     static SessionStopSafetySnapshot Pass(params (string Id, int? Pid)[] sessions) => new(2, null, [.. sessions.Select(s => new SessionStopSafety(
