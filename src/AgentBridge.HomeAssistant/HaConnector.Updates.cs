@@ -22,16 +22,9 @@ public sealed partial class HaConnector
     DateTimeOffset nextUpdateCheck;
     Task<UpdateRelease?>? updateCheck;
     bool updateCheckPressed;
-    // Once Check was requested here, Install must not return to the older background list.
-    // Background checks still use the cache; an Install with no prior Check keeps its old path.
-    bool updateInstallRevalidates;
     // A press of Check that came while a check was already under way: answered by a check of its
     // own once that one is done, not by one begun before it.
     bool updateCheckQueued;
-    // Counts installs begun; a check begun before the latest one says nothing newer than what that
-    // install's own check found, and is not laid over it, however late it answers.
-    int installEpoch;
-    int updateCheckEpoch;
     // What the last check found: latest unknown (null) when it could not be established.
     string? updateLatest;
     // Whether any check has answered, either way, since this host started: until one has, the
@@ -41,23 +34,7 @@ public sealed partial class HaConnector
     string? updateUrl;
     // How the last attempt ended, while it is still news (Set-DaemonUpdateVerdict).
     (string Stage, string Detail, DateTimeOffset Until)? updateVerdict;
-    // Where an install has got to while it runs.
-    (string Stage, double? Proportion)? updateProgress;
-    Task? installing;
-    // The release this host is restarting into, kept in the ledger so the host that comes back
-    // can say how it ended (Invoke-DaemonUpdateOutcome's outcome file).
-    UpdateAttempt? updateAttempt;
-    bool updateAttemptHere;
-    // The newest notice answering a press, until Home Assistant has taken it: tried again until it
-    // does or a newer one replaces it. They share one notification_id, so only the newest means
-    // anything, and they are sent one at a time so an older one never lands after a newer one.
-    long noticeSeq;
-    (long Seq, string Title, string Message)? noticePending;
-    DateTimeOffset nextNoticeTry;
-    readonly SemaphoreSlim noticeSend = new(1, 1);
     string? updateSignature;
-
-    sealed record UpdateAttempt(string Target, string Before, DateTimeOffset At, string? Url);
 
     string UpdateEntity(string key) => HaContract.MachineEntityId("button", key, Slug);
 
@@ -90,9 +67,6 @@ public sealed partial class HaConnector
 
     async Task UpdatesAsync(DateTimeOffset now, CancellationToken ct)
     {
-        bool retry;
-        lock (gate) { retry = now >= nextNoticeTry && noticePending is not null; }
-        if (retry) { await SendNoticeAsync(ct); }
         if (!updateServing)
         {
             await PublishUpdateAsync(now, ct);
@@ -106,21 +80,16 @@ public sealed partial class HaConnector
         if (updateCheckQueued && updateCheck is null)
         {
             updateCheckQueued = false;
-            if (!UpdateBusy) { StartCheck(now, pressed: true); }
-            else { log(PressedDuringUpdate); }
+            StartCheck(now, pressed: true);
         }
-        if (updateCheck is null && !UpdateBusy && now >= nextUpdateCheck) { StartCheck(now, pressed: false); }
+        if (updateCheck is null && now >= nextUpdateCheck) { StartCheck(now, pressed: false); }
         await PublishUpdateAsync(now, ct);
     }
-
-    // A press of Check during an install, which looks for itself and says what it found.
-    const string PressedDuringUpdate = "Home Assistant connector: update check pressed: not checked, as an update is under way here and reports what it finds";
 
     // Get-BridgeUpdateStatus, forced or on the interval. Run beside the passes: a release feed
     // that is slow to answer must hold up no session's card.
     void StartCheck(DateTimeOffset now, bool pressed)
     {
-        if (pressed) { updateInstallRevalidates = true; }
         nextUpdateCheck = now + options.UpdateCheck;
         if (updateCheck is not null)
         {
@@ -128,7 +97,6 @@ public sealed partial class HaConnector
             return;
         }
         updateCheckPressed = pressed;
-        updateCheckEpoch = installEpoch;
         updateCheck = Begin(() => updates!.CheckAsync(updateCancel.Token, pressed).WaitAsync(options.UpdateCheckTimeout, time));
     }
 
@@ -142,21 +110,9 @@ public sealed partial class HaConnector
     {
         var pressed = updateCheckPressed;
         updateCheckPressed = false;
-        // An install looks for itself, and what it found is what the entity shows until it ends.
         // Cancelled only matters when the connector is stopping: otherwise it is a request that
         // timed out (HttpClient's timeout is a cancellation), and as much a failure as any other.
-        if ((done.IsCanceled && updateCancel.IsCancellationRequested) || UpdateBusy)
-        {
-            if (pressed && !updateCancel.IsCancellationRequested) { log(PressedDuringUpdate); }
-            return;
-        }
-        if (updateCheckEpoch != installEpoch)
-        {
-            // Begun before an install that has since looked for itself: older news. A press it was
-            // to answer gets a check of its own.
-            if (pressed) { updateCheckQueued = true; }
-            return;
-        }
+        if (done.IsCanceled && updateCancel.IsCancellationRequested) { return; }
         lock (gate) { updateCheckAnswered = true; }
         if (done.IsCanceled || done.Exception is not null)
         {
@@ -190,7 +146,7 @@ public sealed partial class HaConnector
                 updateUrl = updates!.ReleasesUrl;
                 // A press has to answer for itself: "already current" changes nothing else on the
                 // entity, and an identical publish is not a change Home Assistant shows.
-                if (pressed && !UpdateBusy)
+                if (pressed)
                 {
                     updateVerdict = ("current", $"Checked just now; {Installed} is the latest release.", now + options.UpdateVerdict);
                 }
@@ -214,183 +170,6 @@ public sealed partial class HaConnector
         }
     }
 
-    // A press of Install: refused while an update runs (#196), otherwise the spinner at once and
-    // the update beside the passes.
-    async Task InstallPressedAsync(DateTimeOffset now, CancellationToken ct)
-    {
-        log("Home Assistant connector: install update requested from Home Assistant");
-        if (UpdateBusy)
-        {
-            string detail;
-            lock (gate)
-            {
-                detail = updateProgress is { } p
-                    ? $"an update to {updateLatest ?? "the latest release"} is already {Doing(p.Stage)} here"
-                    : "an update is already under way here";
-            }
-            log($"Home Assistant connector: install press not acted on: {detail}");
-            await TellAsync($"Bridge update already running on {options.MachineName}",
-                $"This press did not start an update: {detail}. That update reports here when it finishes.", ct);
-            return;
-        }
-        installEpoch++;
-        lock (gate)
-        {
-            updateVerdict = null;
-            updateProgress = ("checking", null);
-            var revalidate = updateInstallRevalidates;
-            installing = Task.Run(() => InstallAsync(updateCancel.Token, revalidate), CancellationToken.None);
-        }
-        await PublishUpdateAsync(now, ct);
-    }
-
-    // An install running, or one handed to the updater whose host has not exited yet.
-    bool UpdateBusy
-    {
-        get { lock (gate) { return installing is { IsCompleted: false } || updateAttemptHere; } }
-    }
-
-    static string Doing(string stage) => stage switch
-    {
-        "checking" => "being checked",
-        "downloading" => "downloading",
-        "restarting" => "restarting into it",
-        _ => stage,
-    };
-
-    // Invoke-BridgeSelfUpdate, in the host: the release looked for again (Install acts on what is
-    // newest now, not on what the last check found), downloaded, and handed to the updater, which
-    // replaces the host once it has exited and starts it again.
-    async Task InstallAsync(CancellationToken ct, bool revalidate)
-    {
-        string? target = null;
-        try
-        {
-            var release = await updates!.CheckAsync(ct, pressed: revalidate).WaitAsync(options.UpdateCheckTimeout, time, ct);
-            if (release is null)
-            {
-                var detail = $"{Installed} is already installed, and it is the latest release";
-                lock (gate)
-                {
-                    updateLatest = Installed;
-                    updateNotes = "";
-                    updateProgress = null;
-                    updateVerdict = ("current", detail, time.GetUtcNow() + options.UpdateVerdict);
-                }
-                log($"Home Assistant connector: self-update: {detail}");
-                await SayAsync(() => PublishUpdateAsync(time.GetUtcNow(), ct), "say there is no newer release", ct);
-                await TellAsync($"No newer bridge release on {options.MachineName}", $"The bridge update did not start: {detail}", ct);
-                return;
-            }
-            target = release.Version;
-            lock (gate)
-            {
-                updateLatest = release.Version;
-                updateNotes = release.Notes ?? "";
-                updateUrl = release.Url ?? updates.ReleasesUrl;
-                updateProgress = ("downloading", 0);
-            }
-            log($"Home Assistant connector: self-update: downloading {release.Version}");
-            await updates.DownloadAsync(release, percent =>
-            {
-                lock (gate) { if (updateProgress is { Stage: "downloading" }) { updateProgress = ("downloading", Math.Clamp(percent, 0, 100) / 100.0); } }
-            }, ct);
-            ct.ThrowIfCancellationRequested();
-            // Waited for while the entity still says downloading: a usage probe tied to this host
-            // or another in the package finishing (#238). One that cannot be confirmed refuses the
-            // update, said on the entity like any other failure to start.
-            log($"Home Assistant connector: self-update: {release.Version} downloaded; making sure nothing it would end is mid-refresh");
-            await updates.ReadyAsync(ct);
-            ct.ThrowIfCancellationRequested();
-            lock (gate)
-            {
-                updateProgress = ("restarting", null);
-                updateAttempt = new UpdateAttempt(release.Version, Installed, time.GetUtcNow(), updateUrl);
-                updateAttemptHere = true;
-            }
-            // Recorded, or not handed over: the host that comes back has nothing else to go on.
-            if (!SaveLedger())
-            {
-                throw new IOException($"the update could not be recorded in {options.StateFile}, so how it ended could not be told after the restart");
-            }
-            await SayAsync(() => PublishUpdateAsync(time.GetUtcNow(), ct), "show the restart", ct);
-            log($"Home Assistant connector: self-update: restarting into {release.Version}");
-            await updates.ApplyAndRestartAsync(release);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception e)
-        {
-            var why = e.Message;
-            lock (gate)
-            {
-                updateProgress = null;
-                updateAttempt = null;
-                updateAttemptHere = false;
-                updateVerdict = ("failed", why, time.GetUtcNow() + options.UpdateVerdict);
-            }
-            SaveLedger();
-            log($"Home Assistant connector: self-update{(target is null ? "" : $" to {target}")} did not start: {why}");
-            await SayAsync(() => PublishUpdateAsync(time.GetUtcNow(), ct), "say the update did not start", ct);
-            await TellAsync($"Bridge update failed on {options.MachineName}", $"The bridge update did not start: {why}", ct);
-        }
-    }
-
-    // What the update beside the passes says about itself: best effort, as the update must not
-    // depend on Home Assistant (or on agent-ha-bridge not having started meanwhile, which refuses
-    // the write).
-    // A request that timed out is one of those failures (HttpClient's timeout is a cancellation);
-    // only the update itself stopping is not.
-    async Task SayAsync(Func<Task> say, string what, CancellationToken ct)
-    {
-        try { await say(); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception e) { log($"Home Assistant connector could not {what}: {Describe(e)}"); }
-    }
-
-    // A notice answering a press: sent now, or kept and tried again with the passes until Home
-    // Assistant takes it, so a failure it reports is not lost to a moment's refusal. Never throws but
-    // for the connector stopping.
-    async Task TellAsync(string title, string message, CancellationToken ct)
-    {
-        lock (gate) { noticePending = (++noticeSeq, title, message); }
-        await SendNoticeAsync(ct);
-    }
-
-    // Sends whichever notice is newest when its turn comes, so one queued behind a newer one is
-    // never sent after it.
-    async Task SendNoticeAsync(CancellationToken ct)
-    {
-        await noticeSend.WaitAsync(ct);
-        try
-        {
-            (long Seq, string Title, string Message)? pending;
-            lock (gate) { pending = noticePending; }
-            if (pending is not { } n) { return; }
-            try
-            {
-                await NoticeAsync(n.Title, n.Message, ct);
-                lock (gate) { if (noticePending?.Seq == n.Seq) { noticePending = null; } }
-                Resolved("update-notice");
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception e)
-            {
-                lock (gate) { nextNoticeTry = time.GetUtcNow() + options.ButtonsRetry; }
-                Problem("update-notice", $"Home Assistant connector could not send \"{n.Title}\": {Describe(e)}; trying again");
-            }
-        }
-        finally { noticeSend.Release(); }
-    }
-
-    // The update notices all replace one another (notification_id agent_bridge_update_<slug>).
-    Task NoticeAsync(string title, string message, CancellationToken ct) =>
-        ha.CallServiceAsync("persistent_notification", "create", new JsonObject
-        {
-            ["title"] = title,
-            ["message"] = message,
-            ["notification_id"] = $"agent_bridge_update_{Slug}",
-        }, ct);
-
     // The entity as things stand, published when that differs from what was published last. Shared
     // by the passes and the update beside them, so neither publishes over the other with older news.
     async Task PublishUpdateAsync(DateTimeOffset now, CancellationToken ct)
@@ -402,12 +181,9 @@ public sealed partial class HaConnector
             lock (gate)
             {
                 if (updateVerdict is { } v && now >= v.Until) { updateVerdict = null; }
-                var running = updateServing && updateProgress is not null && (installing is { IsCompleted: false } || updateAttemptHere);
-                // Without the buttons the entity still says how an update ended (its outcome).
-                var (stage, proportion, detail) = running ? (updateProgress!.Value.Stage, updateProgress.Value.Proportion, "")
-                    : updateVerdict is { } verdict ? (verdict.Stage, (double?)null, verdict.Detail) : ("", (double?)null, "");
+                var (stage, detail) = updateVerdict is { } verdict ? (verdict.Stage, verdict.Detail) : ("", "");
                 state = updateServing
-                    ? HaPayloads.UpdateState(Installed, updateLatest, updateUrl, updateNotes, running, proportion)
+                    ? HaPayloads.UpdateState(Installed, updateLatest, updateUrl, updateNotes, false, null)
                     : HaPayloads.UpdateState(options.Version);
                 attributes = HaPayloads.UpdateAttributes(stage, detail);
             }
@@ -423,7 +199,6 @@ public sealed partial class HaConnector
     async Task StopUpdatesAsync()
     {
         await updateCancel.CancelAsync();
-        try { if (installing is { } i) { await i; } } catch (Exception e) when (e is OperationCanceledException or AgentHaBridgeRunning) { }
         try { if (updateCheck is { } c) { await c; } } catch (Exception) { }
     }
 }
