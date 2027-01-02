@@ -57,6 +57,9 @@ public static class SwitchRecord
 
     public static SwitchMark Now(TimeProvider time, string? run = null) => new(time.GetUtcNow(), run ?? ThisRun, (long)time.GetElapsedTime(0).TotalMilliseconds);
 
+    // A record's folder as it names one (InstallStateFile.FolderOf): a slot, or the in-place "current".
+    public static string? LayoutOf(string? folder) => folder is null ? null : folder.StartsWith("slots/", StringComparison.Ordinal) ? "slot" : "in-place";
+
     public static string HistoryOf(string path) => Path.ChangeExtension(path, null) + ".history.json";
 
     public static SwitchEntry? Read(string path) => ReadAs<SwitchEntry>(path, MaxBytes) is { } e && Valid(e) ? e : null;
