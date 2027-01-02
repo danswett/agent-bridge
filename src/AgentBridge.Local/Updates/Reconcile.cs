@@ -83,7 +83,12 @@ public static class Reconcile
         foreach (var profile in seen.Profiles)
         {
             var host = Host(seen, profile);
-            if (host is not null && SameFolder(host.Folder, current.Folder)) { continue; }
+            if (host is not null && SameFolder(host.Folder, current.Folder))
+            {
+                // Its folder is right, but a switch that started it stopped before its proof: that proof is still owed.
+                if (SameProfile(state.Unproven, profile) && HeldUntil(seen, state, current) is null) { return new Step.Switch(profile, current, host); }
+                continue;
+            }
             // A held current with nothing to go back to is still the only version there is: a missing host is
             // started from it, and a host running from somewhere else is left serving until the hold ends. That one
             // is only said once every other profile has been looked at: it must not hide a host that is down.
@@ -126,8 +131,10 @@ public static class Reconcile
     static bool Verifies(Observed seen, VersionRef version) => seen.Folders.Any(f => f.Verifies && SameFolder(f.Version.Folder, version.Folder));
 
     // Profile names compare as LocalEndpoint and ProfileApps compare them: without case on Windows.
-    static HostSeen? Host(Observed seen, string profile) => seen.Hosts.FirstOrDefault(h => string.Equals(h.Profile, profile,
-        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
+    static HostSeen? Host(Observed seen, string profile) => seen.Hosts.FirstOrDefault(h => SameProfile(h.Profile, profile));
+
+    public static bool SameProfile(string? a, string? b) =>
+        string.Equals(a, b, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     public static bool SameFolder(string? a, string? b) => a is not null && b is not null
         && string.Equals(a.Replace('\\', '/').TrimEnd('/'), b.Replace('\\', '/').TrimEnd('/'), StringComparison.OrdinalIgnoreCase);

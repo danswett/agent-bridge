@@ -236,4 +236,54 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Empty(machine.Journal);
         Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
     }
+
+    [Fact]
+    public void A_repair_to_current_cut_short_after_the_start_leaves_its_proof_owed_to_the_next_look()
+    {
+        machine.Record = new InstallState(X, N, null, 1, []);
+        var old = machine.Run(P, N);
+        machine.CrashAfter = "start:1";
+        Assert.Throws<FakeHostProcesses.Crashed>(() => Switch(old));
+        machine.PowerBackOn();
+
+        var onX = Assert.Single(machine.AliveNow).Seen;
+        Assert.Equal(new Step.Switch(P, X, onX), Reconcile.Next(machine.Seen(P, null, N, X)));
+        var outcome = Switch(onX);
+        Assert.Equal((SwitchResult.Switched, "default's host is on 0.1.5"), (outcome.Result, outcome.Said));
+        Assert.Equal(new Step.Nothing("up to date (0.1.5)"), Reconcile.Next(machine.Seen(P, null, N, X)));
+    }
+
+    [Fact]
+    public void An_old_host_that_leaves_while_the_ask_is_still_being_made_is_gone_from_that_moment()
+    {
+        var old = machine.Run(P, N);
+        using var release = new ManualResetEventSlim();
+        machine.OnAsk = (host, _) => { host.ExitsAt = machine.Time.GetUtcNow() + 0.4 * Second; machine.Calls.Hold(); release.Wait(TimeSpan.FromSeconds(30)); return Task.CompletedTask; };
+        machine.ProofOf["0.1.5"] = After(0.7 * Second);
+        try
+        {
+            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old)));
+            Assert.Equal(0.4 * Second, machine.At("start 0.1.5"));
+            Assert.Equal((SwitchResult.Switched, false, (TimeSpan?)(0.7 * Second)), (outcome.Result, outcome.EndedByForce, outcome.HostAway));
+        }
+        finally { release.Set(); }
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public void A_wall_clock_set_back_or_forward_moves_neither_the_three_nor_the_twenty_seconds(int hours)
+    {
+        var old = machine.Run(P, N);
+        var step = TimeSpan.FromHours(hours);
+        machine.OnAsk = (_, _) => { machine.Time.Step(step); return Task.CompletedTask; };
+        var read = 0;
+        machine.ProofOf["0.1.5"] = _ => { if (read++ == 0) { machine.Time.Step(step); } return Task.FromResult<Proof?>(null); };
+
+        var outcome = Switch(old);
+
+        Assert.Equal(HostSwitcher.HandOver, machine.At($"end {old.Pid}"));
+        Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.At("start 0.1.4"));
+        Assert.Equal((SwitchResult.Returned, (TimeSpan?)HostSwitcher.ProofWithin), (outcome.Result, outcome.HostAway));
+    }
 }

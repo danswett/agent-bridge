@@ -4,11 +4,12 @@ using Xunit;
 namespace AgentBridge.Local.Tests;
 
 // A clock that moves only when it is told to. A timer fires on the thread that moves the clock, at exactly its time.
+// Elapsed time (timestamps and timers) and the wall clock are apart, as on a machine: Step sets the wall clock alone.
 sealed class FakeClock : TimeProvider
 {
     sealed class Timer(FakeClock clock, TimerCallback callback, object? state) : ITimer
     {
-        public DateTimeOffset? Due;
+        public TimeSpan? Due;
         public void Fire() => callback(state);
         public bool Change(TimeSpan dueTime, TimeSpan period) { lock (clock.timers) { Due = dueTime < TimeSpan.Zero ? null : clock.now + dueTime; } return true; }
         public void Dispose() { lock (clock.timers) { clock.timers.Remove(this); } }
@@ -16,10 +17,14 @@ sealed class FakeClock : TimeProvider
     }
 
     readonly List<Timer> timers = [];
-    DateTimeOffset now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+    TimeSpan now, stepped;
+    static readonly DateTimeOffset Origin = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
 
-    public override DateTimeOffset GetUtcNow() { lock (timers) { return now; } }
+    public override DateTimeOffset GetUtcNow() { lock (timers) { return Origin + now + stepped; } }
+    public override long GetTimestamp() { lock (timers) { return now.Ticks; } }
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
     public void Advance(TimeSpan by) { lock (timers) { now += by; } }
+    public void Step(TimeSpan by) { lock (timers) { stepped += by; } }
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
@@ -106,7 +111,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public FakeHostProcesses(InstallState record) { Record = record with { Generation = 1 }; Began = Time.GetUtcNow(); }
 
-    public TimeSpan Elapsed => Time.GetUtcNow() - Began;
+    public TimeSpan Elapsed => Time.GetElapsedTime(0);
     // Journal times are written and read in the invariant culture, so At parses them on a comma-decimal machine too.
     string Stamp => Elapsed.TotalSeconds.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
     public IEnumerable<Running> AliveNow => Processes.Where(p => !p.Ended && !(p.ExitsAt <= Time.GetUtcNow()));

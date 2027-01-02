@@ -26,12 +26,12 @@ public sealed class InstallStateTests : IDisposable
     [Fact]
     public void A_record_written_is_read_back_the_same()
     {
-        var written = Written(null, new InstallState(V2, V1, V3).WithFailedProof("0.1.3", Now));
+        var written = Written(null, new InstallState(V2, V1, V3).WithFailedProof("0.1.3", Now) with { Unproven = "work" });
         var read = InstallStateFile.Read(root);
         Assert.Equal(StateRead.Ok, read.Read);
         Assert.Equal(written, read.State);
         Assert.Equal((V2, V1, V3, 1L), (read.State!.Current, read.State.Previous, read.State.Pending, read.State.Generation));
-        Assert.Equal(new FailedProof("0.1.3", 1, Now), Assert.Single(read.State.FailedProofs));
+        Assert.Equal((new FailedProof("0.1.3", 1, Now), "work"), (Assert.Single(read.State.FailedProofs), read.State.Unproven));
         Assert.Empty(Directory.GetFiles(root, "*.tmp"));
     }
 
