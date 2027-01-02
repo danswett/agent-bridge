@@ -1,0 +1,65 @@
+namespace AgentBridge.Local.Updates;
+
+// #6527 (epic #8397): one look of the supervisor, the first caller of Reconcile and HostSwitcher. Before it, a host that
+// failed to start after an update was only said ("the host failed to start 3 times after the update", on one VM, Dec 8) and
+// the machine stayed on the release that broke it. Here every look reads the record and the verified version folders
+// from disk, so nothing is remembered between looks but the record: a release whose host does not prove itself is left
+// for the version that worked, the failure is counted on disk, and after three the release is held. What is not on disk
+// (the profiles meant to run, their hosts, the release offered) comes from `observe`. A Prepare or a Nothing is handed
+// back: the caller owns downloads and when to look again.
+public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<CancellationToken, Task<UpdateSupervisor.Seen>> observe,
+    TimeProvider time, Action<string> log)
+{
+    public sealed record Seen(IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered);
+
+    public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(50);
+    // HostSwitcher's Calls, handed on when set: tests count the switch's calls so the fake clock waits for each to land.
+    public Action<Action>? Calls { get; init; }
+
+    public async Task<Step> LookAsync(CancellationToken ct = default)
+    {
+        var (read, state, _) = InstallStateFile.Read(root);
+        var seen = await observe(ct).ConfigureAwait(false);
+        var adoptable = read == StateRead.Ok ? null : InstallStateFile.Adopt(root, seen.Hosts.FirstOrDefault(h => h.Folder is not null)?.Folder);
+        List<FolderSeen> folders;
+        // Unreadable is not empty: no folders would make current "not verified" and send the machine back a version.
+        try { folders = [.. InstallStateFile.VerifiedFolders(root).Select(f => new FolderSeen(f, true))]; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            log($"supervisor: the version folders could not be read ({e.GetType().Name}); nothing is done this look");
+            return new Step.Nothing("the version folders could not be read");
+        }
+        var step = Reconcile.Next(new(read, state, adoptable, folders, seen.Profiles, seen.Hosts, seen.Offered, time.GetUtcNow()));
+        switch (step)
+        {
+            case Step.RebuildState rebuild:
+                Write(null, rebuild.State);
+                break;
+            case Step.ReturnToPrevious back:
+                log($"supervisor: returning to the previous version: {back.Why}");
+                Write(state!, Reconcile.Returned(state!));
+                break;
+            case Step.StartHost start:
+                if (hosts.Start(start.Profile, start.Version) is null) { log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}"); }
+                break;
+            case Step.Switch to:
+                var switcher = Calls is { } calls ? new HostSwitcher(hosts, Write, time, log) { Poll = Poll, Calls = calls }
+                    : new HostSwitcher(hosts, Write, time, log) { Poll = Poll };
+                // A fallback is started only from a folder this look saw verify (#10777).
+                await switcher.RunAsync(to.Profile, state!, to.To, to.Old,
+                    v => folders.Any(f => f.Verifies && Reconcile.SameFolder(f.Version.Folder, v.Folder)), ct).ConfigureAwait(false);
+                break;
+            case Step.Nothing nothing:
+                log($"supervisor: {nothing.Why}");
+                break;
+        }
+        return step;
+    }
+
+    InstallState? Write(InstallState? expected, InstallState next)
+    {
+        var (written, why) = InstallStateFile.Write(root, expected, next);
+        if (written is null) { log($"supervisor: the record could not be written: {why}"); }
+        return written;
+    }
+}
