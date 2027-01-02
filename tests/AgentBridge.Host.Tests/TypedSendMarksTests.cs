@@ -201,13 +201,13 @@ public sealed class TypedSendMarksTests : IDisposable
     public async Task Writes_queued_behind_a_hung_one_are_coalesced()
     {
         using var release = new ManualResetEventSlim();
-        var writes = 0;
-        var marks = Marks(writing: () => { if (Interlocked.Increment(ref writes) == 1) { release.Wait(); } });
+        var (writes, held) = (0, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var marks = Marks(writing: () => { if (Interlocked.Increment(ref writes) == 1) { held.SetResult(); release.Wait(); } });
         var typist = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
 
         for (var i = 0; i < 10; i++) { await Sent(typist.InjectAsync(7, Keys())); }
-        // Copilot on #8508: changes queued behind the held write start no write of their own, asserted while it is held.
-        await Task.Delay(50);
+        // Copilot on #8508: changes queued behind the held write start none of their own; Q43: counted once it is held.
+        await held.Task.WaitAsync(Patience);
         Assert.Equal(1, Volatile.Read(ref writes));
         release.Set();
         await Gone(marks);
