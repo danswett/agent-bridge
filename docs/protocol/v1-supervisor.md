@@ -69,6 +69,18 @@ check has passed, until the slice of #8397 that handles each op lands.
 
 It starts, stops and rewrites nothing.
 
+## Starting it
+
+While `update-owner.json` names the supervisor, `SupervisorStart.Ensure` keeps a sign-in task per
+user and root, `AgentBridgeSupervisor_<sid hash>_<root hash>`, that runs the root's
+`agent-bridge-hostw.exe supervise` as the person (interactive token, least privilege). The app at
+start (from `current\` or a slot) and every `hostw serve` of that root call it beside what they
+do, never delaying it: it re-registers the task unless it is exactly that (the task and a sign-in
+trigger for this user enabled, the one action the root's launcher with `supervise`; one Task
+Scheduler cannot read counts as wrong), even while a supervisor runs, and runs it only when the
+supervisor's mutex is not held. Task Scheduler starts it outside any host's job, so ending a host
+never ends it. Before the owner names the supervisor, nothing registers or runs.
+
 ## Snapshot
 
 ```json
