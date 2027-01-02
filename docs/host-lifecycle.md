@@ -352,3 +352,15 @@ registered) or for 20 s. `host.proof` answers it at any moment ([local-pipe.md](
 written to `host-proof.<profile>.json` in the installation's root, replaced on each change and then left alone. Dark: all
 of this happens only where `update-owner.json` names the supervisor; elsewhere no report runs and `host.proof` answers
 `unknown op`. The host never reads the file, and nothing in the host waits for the report or for the relay.
+
+## The supervisor's hands on the host (#6527; not in use yet)
+
+`SupervisorHosts` (`AgentBridge.App.Core`) is the real `IHostProcesses`: what the update supervisor does to a host, and
+which hosts it sees. It starts `agent-bridge-host serve --profile <p>` itself, only from a version folder of its own
+installation (`slots\<version>-<sha256>`, never `current\`, never through a link), with no launcher job and no stop-marker
+check. It sees this installation's serving hosts (not `mcp`, keeper or CLI runs of the same image), each by pid and exact
+start (`HostStart`); one it cannot read whole makes the list unknown, never empty. It reads a host's proof from `host.proof`,
+else from `host-proof.<profile>.json`, and either counts only from that exact process of that profile. It asks
+`host.handover` on a connection only after `host.proof` on that same connection has shown that the process on the pipe is
+the host being asked; a host without the op, or that does not say it is leaving, is ended at 3 s as any other. A process
+it cannot look at counts as running, and it is ended only by its exact start. Nothing calls it yet.
