@@ -31,6 +31,7 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
     static readonly string HostImage = OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host";
     static readonly TimeSpan PipeWait = TimeSpan.FromSeconds(2), EndWait = TimeSpan.FromSeconds(2);
     readonly string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+    readonly System.Collections.Concurrent.ConcurrentDictionary<(int, long), IDisposable> leases = new();
 
     public static SupervisorHosts ForThisMachine(string root, Action<string> log) => new(root, new(NativeHostProcesses.Running, Runs, Kill, Launch,
         async (profile, ct) => await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(ProfileFolders.DefaultRoot, profile)), PipeWait, ct), ElsewhereSession), log);
@@ -38,13 +39,14 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
     // This installation's serving hosts (serve, from current\ or a slot), as the look's observation names them. Helpers
     // running the host's image (mcp, keepers, CLI verbs) and other installations' hosts are not among them. Null when a
     // host of this installation, or a host in this Windows session whose image cannot be read (which may be one), cannot be
-    // read whole: not knowing is not "no host", which would start a second one.
+    // read whole: not knowing is not "no host", which would start a second one. One in another session is another user's.
     public IReadOnlyList<HostSeen>? Running()
     {
         var hosts = new List<HostSeen>();
         foreach (var p in machine.Running())
         {
-            if (p.Image is not { } image || !Path.IsPathFullyQualified(image)) { if (machine.ElsewhereSession(p.Pid)) { continue; } return null; }
+            if (machine.ElsewhereSession(p.Pid)) { continue; }
+            if (p.Image is not { } image || !Path.IsPathFullyQualified(image)) { return null; }
             if (!Named(image, HostImage) || UpdateOwner.RootOf(Path.GetDirectoryName(image)!) is not { } of || !Same(of, root)) { continue; }
             if (NativeHostProcesses.Verb(p.CommandLine) is { } verb && verb != "serve") { continue; }
             if (p.StartedAt is not { } at || PackageProcesses.Profile(p.CommandLine, "host", out _) is not { } profile) { return null; }
@@ -55,12 +57,20 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
         return hosts;
     }
 
-    public bool Alive(int pid, long started) => machine.Runs(pid, started) != false;
+    public bool Alive(int pid, long started) => machine.Runs(pid, started) is not false || !Release(pid, started);
 
-    public bool End(int pid, long started) => machine.Kill(pid, started);
+    public bool End(int pid, long started) => machine.Kill(pid, started) && Release(pid, started);
+
+    // A started host's payload lease (InstallStateFile.Pin), let go once that host is gone.
+    bool Release(int pid, long started)
+    {
+        if (leases.TryRemove((pid, started), out var lease)) { lease.Dispose(); }
+        return true;
+    }
 
     // Only from a version folder of this installation (slots\<version>-<sha256>, which is all VersionRef.Valid admits: never
-    // current\, never a path that leaves the root), and never through a link, which would run a host from elsewhere.
+    // current\, never a path that leaves the root), never through a link anywhere on its path, and only while its payload
+    // passes a launch's own check, held as a launch holds it for as long as the host runs (InstallStateFile.Pin).
     public HostSeen? Start(string profile, VersionRef version)
     {
         if (!ProfileFolders.IsValidProfile(profile) || !version.Valid) { log($"supervisor: no host is started for '{profile}' from {version.Folder}: not a profile and version folder of this installation"); return null; }
@@ -68,14 +78,17 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
         var exe = Path.Combine(folder, HostImage);
         try
         {
-            if (!File.Exists(exe) || new[] { Path.Combine(root, "slots"), folder, exe }.Any(p => File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)))
-            { log($"supervisor: no host is started from {version.Folder}: its host is missing or reached through a link"); return null; }
+            SlotVerification.NoLinks(exe);
+            if (!File.Exists(exe)) { log($"supervisor: no host is started from {version.Folder}: its host is missing"); return null; }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"supervisor: {version.Folder} could not be read ({e.GetType().Name})"); return null; }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException) { log($"supervisor: no host is started from {version.Folder} ({e.Message})"); return null; }
+        if (InstallStateFile.Pin(root, version) is not { } lease) { log($"supervisor: no host is started from {version.Folder}: it no longer passes its verification"); return null; }
         var info = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = folder };
         foreach (var a in new[] { "serve", "--profile", profile }) { info.ArgumentList.Add(a); }
         HostEnvironment.Scrub(info.Environment);
-        return machine.Start(info) is { } started ? new(profile, started.Pid, started.Started, version.Version, version.Folder) : null;
+        if (machine.Start(info) is not { } started) { lease.Dispose(); return null; }
+        leases[started] = lease;
+        return new(profile, started.Pid, started.Started, version.Version, version.Folder);
     }
 
     // The pipe's host.proof, else (a host that cannot be reached, or one from before the op) the proof file. Either counts

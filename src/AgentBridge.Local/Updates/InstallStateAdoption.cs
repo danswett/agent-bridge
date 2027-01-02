@@ -89,9 +89,27 @@ public static partial class InstallStateFile
     // when any of that would be refused; null when it could not be read to tell, which is no reason to drop anything.
     internal static bool? Reverify(string root, VersionRef version)
     {
+        var held = new List<IDisposable>();
+        try { return Reverify(root, version, held); }
+        finally { held.ForEach(h => h.Dispose()); }
+    }
+
+    // A launch's pin of the folder for the supervisor's start: Reverify's checks, with every file it opened held until
+    // the lease is disposed, as a launch holds its slot for the life of its host. Null when refused or unreadable.
+    public static IDisposable? Pin(string root, VersionRef version)
+    {
+        var held = new List<IDisposable>();
+        if (Reverify(root, version, held) == true) { return new Leases(held); }
+        held.ForEach(h => h.Dispose());
+        return null;
+    }
+
+    sealed class Leases(List<IDisposable> held) : IDisposable { public void Dispose() => held.ForEach(h => h.Dispose()); }
+
+    static bool? Reverify(string root, VersionRef version, List<IDisposable> held)
+    {
         var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
         var verifiedFile = folder + ".verified.json";
-        var held = new List<IDisposable>();
         try
         {
             SlotVerification.NoLinks(verifiedFile);
@@ -116,7 +134,6 @@ public static partial class InstallStateFile
         // A malformed target (a lone surrogate GetString cannot decode) is a mismatch, as SlotLayout.NamedEntries reads it.
         catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException) { return false; }
         catch (Exception e) when (Unreadable(e)) { return null; }
-        finally { held.ForEach(h => h.Dispose()); }
     }
 
     // SlotPointer's Verified, read as Recall reads it, with the target left as it is written.

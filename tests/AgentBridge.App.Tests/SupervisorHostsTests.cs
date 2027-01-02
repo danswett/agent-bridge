@@ -34,7 +34,7 @@ public sealed class SupervisorHostsTests : IDisposable
         foreach (var dir in new[] { root, root + "-outside" }) { if (Directory.Exists(dir)) { Directory.Delete(dir, recursive: true); } }
     }
 
-    SupervisorHosts Hosts() => new(root, new(() => running, (_, _) => true, (_, _) => true, info => { started.Add(info); return (42, Ticks); },
+    SupervisorHosts Hosts(string? at = null) => new(at ?? root, new(() => running, (_, _) => true, (_, _) => true, info => { started.Add(info); return (42, Ticks); },
         (_, _) => pipe is { } p ? Task.FromResult<IClientChannel>(p) : throw new HostNotRunningException("no host"), elsewhere.Contains), _ => { });
 
     static HostProof Proof(int pid, long start, string profile) =>
@@ -44,7 +44,17 @@ public sealed class SupervisorHostsTests : IDisposable
     {
         var folder = Path.Combine([root, .. parts]);
         Directory.CreateDirectory(folder);
-        File.WriteAllText(Path.Combine(folder, HostImage), "");
+        File.WriteAllText(Path.Combine(folder, HostImage), "the host");
+        return folder;
+    }
+
+    // A version folder as SlotPointer.Remember leaves it verified: its host, its package and the kept verification.
+    string Payload()
+    {
+        var folder = Folder("slots", $"1.2.0-{Sha}");
+        Directory.CreateDirectory(Path.Combine(root, "packages"));
+        File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), "package");
+        File.WriteAllText(folder + ".verified.json", $$"""{"Target":{"Slot":{"RelativePath":"{{v2.Folder}}","Version":"1.2.0","Digest":{"Algorithm":"SHA256","Hex":"{{Sha}}"},"ManifestIdentity":"m"},"Package":"packages/p.nupkg"},"PackageLength":7,"Files":[{"Name":"{{HostImage}}","Length":8,"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData("the host"u8))}}"}],"Required":[]}""");
         return folder;
     }
 
@@ -75,10 +85,13 @@ public sealed class SupervisorHostsTests : IDisposable
     }
 
     // An installation is one user's (LocalAppData): a host in another Windows session is not this one's, read or not.
-    [Fact]
-    public void A_host_whose_image_cannot_be_read_in_another_session_is_not_this_installations()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_host_in_another_session_is_not_this_installations(bool imageRead)
     {
-        running.AddRange([Seen(10, Path.Combine(root, "current"), "serve"), Seen(20, Path.Combine(root, "current"), "serve") with { Image = null }]);
+        var other = Seen(20, Path.Combine(root, "current"), "serve --profile work");
+        running.AddRange([Seen(10, Path.Combine(root, "current"), "serve"), imageRead ? other : other with { Image = null }]);
         elsewhere.Add(20);
         Assert.Equal([new HostSeen("default", 10, Ticks, null, "current")], Hosts().Running()!);
     }
@@ -86,13 +99,49 @@ public sealed class SupervisorHostsTests : IDisposable
     [Fact]
     public void A_host_is_started_from_its_version_folder_for_its_profile_and_named_by_pid_and_start()
     {
-        var folder = Folder("slots", $"1.2.0-{Sha}");
+        var folder = Payload();
+        var hosts = Hosts();
 
-        Assert.Equal(host, Hosts().Start("work", v2));
+        Assert.Equal(host, hosts.Start("work", v2));
 
         var info = Assert.Single(started);
         Assert.Equal((Path.Combine(folder, HostImage), folder), (info.FileName, info.WorkingDirectory));
         Assert.Equal(["serve", "--profile", "work"], info.ArgumentList);
+        // Its payload is held as a launch holds it, for as long as the host runs.
+        Assert.ThrowsAny<IOException>(() => File.WriteAllText(Path.Combine(folder, HostImage), "changed"));
+        Assert.True(hosts.End(42, Ticks));
+        File.WriteAllText(Path.Combine(folder, HostImage), "changed");
+    }
+
+    [Fact]
+    public void No_host_is_started_from_a_payload_that_no_longer_matches_its_verification()
+    {
+        File.WriteAllText(Path.Combine(Payload(), HostImage), "the hosT");
+
+        Assert.Null(Hosts().Start("work", v2));
+        Assert.Empty(started);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]   // on Windows the junction is made by cmd.exe /c mklink /J, a real child process
+    public void No_host_is_started_through_a_link_at_or_above_the_installation_root()
+    {
+        Payload();
+        var link = root + "-link";
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, root]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+            mklink.StandardOutput.ReadToEnd();
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+        else { Directory.CreateSymbolicLink(link, root); }
+        try
+        {
+            Assert.Null(Hosts(link).Start("work", v2));
+            Assert.Empty(started);
+        }
+        finally { Directory.Delete(link); }
     }
 
     // Each has a host image where the path leads: only the guard stops it.
