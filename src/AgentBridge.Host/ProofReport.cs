@@ -123,12 +123,9 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 // An answer counts only inside the budget: one that returns after it (a probe that blocked) proves nothing.
                 if (serving && !pipe && left > TimeSpan.Zero)
                 { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false) && time.GetElapsedTime(began) < Within; }
-                // Only a pass after the fresh one asked for counts (ProofInputs.Fresh); one that fails is asked for again.
-                if (serving && fresh is null or { IsFaulted: true } or { IsCanceled: true })
-                {
-                    try { fresh = host.Fresh(asking.Token); }
-                    catch (Exception e) when (e is not OutOfMemoryException) { fresh = Task.FromException(e); }
-                }
+                // Only a pass after the fresh one asked for counts (ProofInputs.Fresh); one that fails is asked for again. Asked off
+                // the look: SearchAfreshAsync runs discovery, store reads included, before it returns its task.
+                if (serving && fresh is null or { IsFaulted: true } or { IsCanceled: true }) { fresh = Off(() => host.Fresh(asking.Token)).Unwrap(); }
                 // A pass under way says nothing new: the last whole one stands.
                 var pass = serving && fresh is { IsCompletedSuccessfully: true } ? (seen = host.Pass() ?? seen) : null;
                 string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
@@ -171,9 +168,9 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                     if (host.Root is not null && written != last) { log("proof: the final report beside the record could not be written; the pipe still answers it"); }
                     return;
                 }
-                // No wait runs past the budget, so the final report is said at 20 s however long the look took.
+                // No wait runs past the budget; with none left (it ran out during this look), the next look is the final one.
                 left = Within - time.GetElapsedTime(began);
-                await DelayAsync(left < Poll ? left : Poll, stopping).ConfigureAwait(false);
+                if (left > TimeSpan.Zero) { await DelayAsync(left < Poll ? left : Poll, stopping).ConfigureAwait(false); }
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
@@ -210,7 +207,8 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         try
         {
-            var answer = host.PipeAnswers(bound.Token).WaitAsync(wait, host.Time, stopping);
+            // Off the look too: a probe that blocks before it returns its task must not hold the look past its wait.
+            var answer = Off(() => host.PipeAnswers(bound.Token)).Unwrap().WaitAsync(wait, host.Time, stopping);
             if (!answer.IsCompleted) { host.Waiting(wait); }
             return await answer.ConfigureAwait(false);
         }

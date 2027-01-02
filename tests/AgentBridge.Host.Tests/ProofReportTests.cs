@@ -17,7 +17,8 @@ public sealed class ProofReportTests : IDisposable
     readonly List<string> logged = [];
     readonly List<string> headless = [];
     readonly List<string> keepers = [];
-    bool serving = true, pipe = true, writes, late;
+    bool serving = true, pipe = true, writes, late, probeHolds, freshHolds;
+    Action? midLook; // run at the first read of the relay: as a look builds its report, after it decided `final`
     // How long the pipe probe takes on the fake clock; and, with a store read held, the reads run and those settled (ended or held).
     TimeSpan probe;
     int reads, settled;
@@ -41,13 +42,13 @@ public sealed class ProofReportTests : IDisposable
     ProofReport Report() => new(new ProofInputs
     {
         Version = "0.1.2", Payload = Payload, Profile = "default", Root = writes ? root : null, Serving = () => serving,
-        PipeAnswers = _ => { time.Advance(late ? ProofReport.Within + TimeSpan.FromSeconds(1) : probe); return pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task; },
+        PipeAnswers = _ => { if (probeHolds) { Hold(); } time.Advance(late ? ProofReport.Within + TimeSpan.FromSeconds(1) : probe); return pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task; },
         Pass = () => throws == "pass" ? throw new IOException("pass") : pass,
         Headless = id => { if (throws != "keepers") { Hold(); } return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
         KeeperSessions = () => { if (throws == "keepers") { Hold(); throw new IOException("store"); } lock (keepers) { return [.. keepers]; } },
-        Relay = () => relay, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
+        Relay = () => { (midLook, var run) = (null, midLook); run?.Invoke(); return relay; }, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
         Off = call => { if (blocked is null) { call(); return; } Interlocked.Increment(ref reads); Task.Run(() => { try { call(); } finally { Interlocked.Increment(ref settled); } }); }, Waiting = wait => waits.Writer.TryWrite(wait),
-        Fresh = _ => fresh?.Task ?? Task.CompletedTask,
+        Fresh = _ => { if (freshHolds) { Hold(); } return fresh?.Task ?? Task.CompletedTask; },
     }, m => { lock (logged) { logged.Add(m); } });
 
     // A read held by the test counts as settled while it is held: the clock then moves on without it.
@@ -137,6 +138,18 @@ public sealed class ProofReportTests : IDisposable
     }
 
     // Copilot on #10780: no wait runs past what is left of the 20 s, so a probe that takes a moment cannot push the final report later.
+    // Copilot on #10780: the 20 s can run out between deciding `final` and the wait after it; a negative wait threw there.
+    [Fact]
+    public async Task A_deadline_that_passes_during_a_look_still_ends_in_a_final_report()
+    {
+        pass = Pass(("headless-1", 300));
+        headless.Add("headless-1");
+        midLook = () => time.Advance(ProofReport.Within + TimeSpan.FromSeconds(1));
+        var report = Report();
+        await RunAsync(report);
+        Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving);
+    }
+
     [Fact]
     public async Task A_probe_that_takes_a_moment_does_not_push_the_final_report_past_20_s()
     {
@@ -239,15 +252,19 @@ public sealed class ProofReportTests : IDisposable
     }
 
     // A store that blocks (InboxStore.Open waits on its mutex) leaves what it would say unread, never the report late: the
-    // final one is still said at 20 s, naming what could not be read. #8510 read the keepers on the look itself (Q12's P2).
+    // final one is still said at 20 s, naming what could not be read. #8510 read the keepers on the look itself (Q12's P2);
+    // a pipe probe or the fresh pass's ask that blocks before it returns its task is run off the look as well (Copilot,
+    // #10781: SearchAfreshAsync runs discovery, store reads included, before it returns), and then proves nothing.
     [Theory]
     [InlineData("headless", "session headless-1: whether it is headless could not be read")]
     [InlineData("keepers", "session headless-1: its keeper has not registered")]
-    public async Task A_store_read_that_blocks_does_not_hold_the_final_report_past_its_deadline(string read, string unresolved)
+    [InlineData("probe", "session headless-1: whether it is headless could not be read")]
+    [InlineData("fresh", null)]
+    public async Task A_store_read_that_blocks_does_not_hold_the_final_report_past_its_deadline(string read, string? unresolved)
     {
         pass = Pass(("headless-1", 300));
         headless.Add("headless-1");
-        throws = read == "keepers" ? "keepers" : null;
+        (throws, probeHolds, freshHolds) = (read == "keepers" ? "keepers" : null, read == "probe", read == "fresh");
         blocked = new ManualResetEventSlim(false);
         try
         {
@@ -256,8 +273,8 @@ public sealed class ProofReportTests : IDisposable
             var took = await RunAsync(report);
 
             Assert.Equal(ProofReport.Within, took);
-            Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving);
-            Assert.Equal([unresolved], report.Now().Unresolved);
+            Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving == (read is not ("probe" or "fresh")));
+            Assert.Equal(unresolved is null ? [] : [unresolved], report.Now().Unresolved);
         }
         finally { blocked.Set(); }
     }
