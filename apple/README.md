@@ -30,6 +30,8 @@ the connected host offers them, such as a capable remote Windows host.
 
 ## Workflows
 
+- Report traffic and acknowledgements advance the stream without rebuilding
+  the session list. A replacement snapshot appears only once it is complete.
 - Local and encrypted remote fleet feeds; reconnect, snapshots and sequence-gap
   recovery; usage/update snapshots and events retain wire order during recovery
   and manual refresh; explicit offline state and canonical local/remote identity.

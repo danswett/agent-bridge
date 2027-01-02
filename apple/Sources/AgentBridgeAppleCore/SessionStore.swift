@@ -6,6 +6,7 @@ public struct SessionStore: Sendable {
     public private(set) var lastSequence: Int?
     public private(set) var isSynchronized = false
     public private(set) var discoveryHold: String?
+    private var projectionPending = false
     private var order: [String] = []
     private var snapshot: [String: BridgeSession]?
     private var snapshotOrder: [String] = []
@@ -15,8 +16,17 @@ public struct SessionStore: Sendable {
     public init() {}
 
     public mutating func expectSubscription(_ requestID: Int) {
+        projectionPending = false
         subscriptionID = requestID
         isSynchronized = false
+    }
+
+    /// A completed snapshot needs publishing even when it contains no rows.
+    /// Sequence and report processing must still run for every envelope.
+    public mutating func takePendingProjection() -> [BridgeSession]? {
+        guard isSynchronized, projectionPending else { return nil }
+        projectionPending = false
+        return orderedSessions
     }
 
     /// Returns false if a sequence gap requires resubscription.
@@ -39,6 +49,7 @@ public struct SessionStore: Sendable {
                 snapshot = nil
                 snapshotOrder = []
                 isSynchronized = false
+                projectionPending = false
                 let needsRequest = !waitingForSnapshot && subscriptionID == nil
                 waitingForSnapshot = true
                 return !needsRequest
@@ -58,6 +69,7 @@ public struct SessionStore: Sendable {
                     order.append(session.id)
                 }
                 sessions[session.id] = session
+                projectionPending = true
             }
         case "session.remove":
             guard let id = envelope.data?["id"]?.string else { return true }
@@ -65,7 +77,8 @@ public struct SessionStore: Sendable {
                 snapshot?.removeValue(forKey: id)
                 snapshotOrder.removeAll { $0 == id }
             } else {
-                sessions.removeValue(forKey: id)
+                guard sessions.removeValue(forKey: id) != nil else { return true }
+                projectionPending = true
                 order.removeAll { $0 == id }
             }
         case "sessions.synced":
@@ -76,6 +89,7 @@ public struct SessionStore: Sendable {
             self.snapshot = nil
             snapshotOrder = []
             isSynchronized = true
+            projectionPending = true
             discoveryHold = envelope.data?["discoveryHeld"]?["reason"]?.string
         case "discovery.changed":
             discoveryHold = envelope.data?["discoveryHeld"]?["reason"]?.string
