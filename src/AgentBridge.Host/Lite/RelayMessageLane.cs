@@ -9,6 +9,9 @@ namespace AgentBridge.Host.Lite;
 internal sealed record RelayLaneMessage(Guid Request, string Target, DeliverySender Sender, string Body, Func<bool> Current,
     Func<bool>? Revoked = null, AgentPrincipal? VerifiedPrincipal = null, DeliveryQueueItem? Durable = null)
 {
+    // #7468: the envelope's verified body digest (dataSha256), so a direct probe after a lost relay ack can carry it.
+    public string? DataSha256 { get; init; }
+
     // The generated record ToString prints every member, body included; a logged or interpolated message must not.
     public override string ToString() => $"RelayLaneMessage {{ Request = {Request:D}, Target = {Target} }}";
 }

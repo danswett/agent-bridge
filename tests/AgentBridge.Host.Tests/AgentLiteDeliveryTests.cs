@@ -7,6 +7,7 @@ using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -502,6 +503,57 @@ public sealed partial class AgentLiteDeliveryTests
             driver.Observe(Shown(2, SessionStatus.Working, text), f.Clock.GetUtcNow(), f.Drivers.Arm);
             Assert.Equal((true, "sess-9 on SENDER"), driver.PromptSender);
             Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #7468: a relay-routed send is held under its relay principal (agent:host/session); the sender's later lite probe for the same
+    // request, from that same host and session, finds it rather than reading not-found after the receiver accepted it.
+    [WindowsFact("The durable lane journal requires Windows.")]
+    public void A_relay_routed_send_is_found_by_its_senders_lite_probe()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-record-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            _ = lane.Resolve();
+            var sender = new DeliverySender("agent:SENDER/sess-9");
+            var durable = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, sender, "hi", f.Account, f.ProcessOf(Target)!, f.Clock.GetUtcNow());
+            // Held as RelayMessageComposition holds it: under the relay principal (relay trust is not under test here).
+            var offered = lane.Offer(Guid.Parse(Req), Target, sender, "hi", () => true, durable: durable);
+            Assert.Equal(DeliveryOfferState.Queued, offered.State);
+
+            ILiteReceiptRecord record = f.Build(composition: lane);
+            Assert.NotNull(record.Recorded(Envelope("hi")));
+            Assert.Null(record.Recorded(Envelope("hi", session: "sess-other")));
+            // A body taken with no relay digest recorded says none, so the sender still fails closed.
+            Assert.Null(record.Recorded(Envelope("hi"))!.DataSha256);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #7468 (thread): after a lost relay ack, the sender's direct probe must carry the digest the relay envelope verified with,
+    // or the sender's digest check reads a mismatch for a body the receiver holds.
+    [WindowsFact("The durable lane journal requires Windows.")]
+    public void A_relay_held_body_is_probed_with_its_relay_digest()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-digest-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            _ = lane.Resolve();
+            var sender = new DeliverySender("agent:SENDER/sess-9");
+            var durable = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, sender, "hi", f.Account, f.ProcessOf(Target)!, f.Clock.GetUtcNow());
+            Assert.Equal(DeliveryOfferState.Queued, lane.Offer(Guid.Parse(Req), Target, sender, "hi", () => true, durable: durable).State);
+            var digest = Envelope("hi").Body.DataSha256;
+            // As LaneCompositionRelayHandoff records it once the lane takes the relay body.
+            lane.RelayDigests.Record(Guid.Parse(Req), sender.Id, Target, digest);
+
+            ILiteReceiptRecord record = f.Build(composition: lane);
+            Assert.Equal(digest, record.Recorded(Envelope("hi"))!.DataSha256);
+            Assert.Null(record.Recorded(Envelope("hi", session: "sess-other")));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }

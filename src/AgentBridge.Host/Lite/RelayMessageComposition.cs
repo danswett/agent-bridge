@@ -123,9 +123,9 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
                 RelayMessageSender.AnyInstance, d.Request), parts.Key);
         }
         catch (CapsuleException e) { parts.Log($"relay message {id}: capsule not opened ({e.Code}); left queued at the relay"); return null; }
-        string? body, refusal;
+        string? body, refusal, digest;
         byte[]? signer;
-        try { (body, refusal) = RelayMessageEvidence.Verify(plain, d, account, self, parts.Peers, out signer); }
+        try { (body, refusal) = RelayMessageEvidence.Verify(plain, d, account, self, parts.Peers, out signer, out digest); }
         finally { CryptographicOperations.ZeroMemory(plain); }
         if (body is null) { parts.Log($"relay message {id}: sender evidence not verified (O1: {refusal}); left queued at the relay"); return null; }
         var sender = new DeliverySender(d.Principal);
@@ -134,7 +134,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         sessions[d.Request] = d.Session;
         // Drain re-checks that the sender host is still pinned with the key this envelope verified against (revocation fails closed).
         return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account
-            && RelayMessageEvidence.SenderPinned(parts.Peers, d.Principal, signer), Durable: durable);
+            && RelayMessageEvidence.SenderPinned(parts.Peers, d.Principal, signer), Durable: durable) { DataSha256 = digest };
     }
 
     public async ValueTask DisposeAsync()
