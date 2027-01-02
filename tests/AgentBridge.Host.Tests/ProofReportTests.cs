@@ -194,7 +194,8 @@ public sealed class ProofReportTests : IDisposable
         Assert.True(proof.ToProof().Serving);
     }
 
-    // Copilot on #10781: the pass the host's start took came before it could tell headless sessions apart (their keepers'`n    // `copilot --acp` runtimes), so only a pass the report asks for counts, and resumed sessions are not left out.
+    // Copilot on #10781: the pass the host's start took came before it could tell headless sessions apart (their keepers'
+    // `copilot --acp` runtimes), so only a pass the report asks for counts, and resumed sessions are not left out.
     [Fact]
     public async Task Only_a_pass_after_the_report_began_says_the_sessions_are_back()
     {
