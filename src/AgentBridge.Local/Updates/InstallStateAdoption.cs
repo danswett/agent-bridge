@@ -83,9 +83,10 @@ public static partial class InstallStateFile
     }
 
     // #10783: a kept verification says the folder verified once, not that it still does. This checks it again with a
-    // launch's own checks (SlotVerification), so it refuses exactly what a launch refuses (Q43 on #10800). The record
-    // names no digest or manifest, so the kept target is bound by its folder. False when the folder, its package or its
-    // verification would be refused; null when they could not be read to tell, which is no reason to drop anything.
+    // launch's own checks (SlotVerification), so it refuses exactly what a launch refuses (Q43 on #10800). The target
+    // must have the shape a launch accepts (SlotLayout's copy of CheckReference) and name this folder; the record holds
+    // no pointer target to compare it with, so the package must be there too, from which a launch could repair. False
+    // when any of that would be refused; null when it could not be read to tell, which is no reason to drop anything.
     internal static bool? Reverify(string root, VersionRef version)
     {
         var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
@@ -97,14 +98,13 @@ public static partial class InstallStateFile
             if (Bytes(verifiedFile, 1 << 20, out _) is not { } bytes
                 || JsonSerializer.Deserialize<KeptVerification>(new MemoryStream(bytes), KeptJson) is not { } kept
                 || !SlotVerification.Usable(kept.PackageLength, kept.Files, kept.Required)
-                || kept.Target is not { ValueKind: JsonValueKind.Object } target || !target.TryGetProperty("Slot", out var slot)
-                || slot.ValueKind != JsonValueKind.Object || Text(slot, "RelativePath")?.Replace('\\', '/') != version.Folder
-                || Text(target, "Package") is not { Length: > 0 } package) { return false; }
+                || kept.Target is not { ValueKind: JsonValueKind.Object } target || SlotLayout.SlotName(target) is not { } name
+                || !Reconcile.SameFolder("slots/" + name, version.Folder) || !SlotLayout.Bound(target, name)) { return false; }
             SlotVerification.NoLinks(folder);
             if (!Directory.Exists(folder)) { return false; }
-            var packagePath = Path.Combine(root, package.Replace('/', Path.DirectorySeparatorChar));
+            var packagePath = Path.Combine(root, Text(target, "Package")!.Replace('/', Path.DirectorySeparatorChar));
             SlotVerification.NoLinks(packagePath);
-            if (SlotVerification.Package(packagePath, kept.PackageLength, verifiedFile, held.Add) == SlotVerification.PackageSeen.Differs) { return false; }
+            if (SlotVerification.Package(packagePath, kept.PackageLength, verifiedFile, held.Add) != SlotVerification.PackageSeen.Matches) { return false; }
             SlotVerification.CheckFiles(folder, kept.Files, kept.Required, held.Add);
             return true;
         }

@@ -99,15 +99,16 @@ public sealed class UpdateSupervisorTests : IDisposable
         var folder = Path.Combine(root, version.Folder);
         Directory.CreateDirectory(Path.Combine(folder, "lib"));
         Directory.CreateDirectory(Path.Combine(root, "packages"));
-        File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), damage.Contains("package") ? "package2" : "package");
+        if (!damage.Contains("gone")) { File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), damage.Contains("length") ? "package2" : "package"); }
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
         File.WriteAllText(folder + ".verified.json", $$"""
-            {"Target":{"Slot":{"RelativePath":"{{version.Folder}}"},"Package":"packages/p.nupkg"},"PackageLength":7,
+            {"Target":{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(damage.Contains("manifest") ? "" : ",\"ManifestIdentity\":\"m\"")}}},
+            "Package":"packages/p.nupkg"},"PackageLength":7,
             "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],
             "Required":[{{(damage.Contains("required") ? "\"lib/gone.dll\"" : "")}}]}
             """);
-        if (damage.Contains("file")) { File.WriteAllText(Path.Combine(folder, "lib", "host.dll"), "the hosT"); }
+        if (damage == "a file differs") { File.WriteAllText(Path.Combine(folder, "lib", "host.dll"), "the hosT"); }
         if (damage.Contains("directory")) { Directory.CreateDirectory(Path.Combine(folder, "stray")); }
     }
 
@@ -134,6 +135,8 @@ public sealed class UpdateSupervisorTests : IDisposable
     [InlineData("a required path is missing", false)]
     [InlineData("the package is not the length verified", false)]
     [InlineData("a directory holds no expected file", false)]
+    [InlineData("the package is gone", false)]
+    [InlineData("the target names no manifest", false)]
     public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(string damage, bool held)
     {
         Payload(Works, damage);

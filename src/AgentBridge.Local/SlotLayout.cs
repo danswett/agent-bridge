@@ -245,7 +245,7 @@ public static class SlotLayout
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     // The <name> of a target SlotPointer.CheckReference accepts, its Slot.RelativePath exactly slots/<name>; null otherwise.
-    static string? SlotName(JsonElement target)
+    internal static string? SlotName(JsonElement target)
     {
         if (!Only(target, "Slot", "Package") || !target.TryGetProperty("Slot", out var slot)
             || !Only(slot, "RelativePath", "Version", "Digest", "ManifestIdentity") || Text(slot, "ManifestIdentity") is null
@@ -259,7 +259,7 @@ public static class SlotLayout
 
     // Whether a target SlotName accepts has its folder named <version>-<sha256>, as SlotPreparation names it. For a SHA1
     // target that SHA256 is the package's, which the pointer does not carry, so the name binds only the version.
-    static bool Bound(JsonElement target, string name)
+    internal static bool Bound(JsonElement target, string name)
     {
         var slot = target.GetProperty("Slot");
         var version = Text(slot, "Version")!;
