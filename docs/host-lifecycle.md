@@ -349,7 +349,8 @@ it answered. So `SupervisorHandOver` only leaves cleanly in that time:
 - **At the ask** it starts its own exit clock (2.5 s), then `PlannedStops.CloseForHandOverAsync` shuts the host to new
   work for good: `DeliveryGate.CloseForGood` refuses deliveries, session claims, quiet leases and typing outside a delivery and revokes
   an uncommitted quiet lease, restarts stop committing, the lane pump stops, and `HostInboxDelivery.Leaving` makes new
-  inbox replies, answers and held first prompts busy. Nothing given back later reopens any of it.
+  inbox replies and answers busy (a launch's first prompt is still appended, unwoken). Nothing given back later reopens any
+  of it.
 - **After the answer** (or 500 ms after the ask, if the answer is stuck on the pipe) it waits for the close: typing
   already under way gets 1 s (the close's wait for the fence), and the close as a whole is waited for until 1.5 s after the
   ask, so the stop is always asked for a second before the exit. Then it stops as an update's `host.stop` does, whatever
