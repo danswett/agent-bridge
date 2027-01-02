@@ -29,7 +29,7 @@ public sealed class LauncherExitsTests : IDisposable
     public async Task Each_end_is_written_in_the_order_seen_with_the_mark_taken_as_it_was_seen()
     {
         var clock = new FakeClock();
-        var path = InstallStateFile.SwitchPath(root, "default", byHost: true)!;
+        var path = InstallStateFile.ProfilePath(root, "host-switch", "default", ".host")!;
         var exits = new LauncherExits(path, clock);
         var seen = clock.GetUtcNow();
         for (var i = 1; i <= 200; i++) { exits.Exited(i, crash: i % 2 == 0); }
@@ -47,7 +47,7 @@ public sealed class LauncherExitsTests : IDisposable
     [Fact]
     public async Task A_host_that_found_the_profile_taken_does_not_overwrite_the_end_already_told()
     {
-        var path = InstallStateFile.SwitchPath(root, "default", byHost: true)!;
+        var path = InstallStateFile.ProfilePath(root, "host-switch", "default", ".host")!;
         var first = new LauncherExits(path, new FakeClock());
         first.Exited(unchecked((int)0xE0434352), crash: true);
         await first.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
@@ -57,5 +57,20 @@ public sealed class LauncherExitsTests : IDisposable
         await second.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
 
         Assert.Equal((unchecked((int)0xE0434352), true), (SwitchRecord.ReadExit(path)!.Code, SwitchRecord.ReadExit(path)!.Crash));
+    }
+
+    // #10807: a dot is legal in a profile name. No profile's host record, its history or its launcher's exit file is the
+    // name of another profile's file, as "a.host"'s record once was a's host record.
+    [Theory]
+    [InlineData("a", "a.host")]
+    [InlineData("a", "a.history")]
+    [InlineData("a", "a.host.exit")]
+    [InlineData("a.host", "a.host.history")]
+    public void No_dotted_profile_names_another_profiles_host_record_or_a_file_kept_beside_it(string profile, string dotted)
+    {
+        string[] Files(string p) => InstallStateFile.SwitchPath(root, p) is { } own && InstallStateFile.ProfilePath(root, "host-switch", p, ".host") is { } host
+            ? [own, SwitchRecord.HistoryOf(own), host, SwitchRecord.HistoryOf(host), SwitchRecord.ExitOf(host)] : throw new ArgumentException(p);
+
+        Assert.Empty(Files(profile).Intersect(Files(dotted), StringComparer.OrdinalIgnoreCase));
     }
 }

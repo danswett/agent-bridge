@@ -81,6 +81,21 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
     public bool Owes(string profile) => (Unproven ?? []).Any(p => Reconcile.SameProfile(p, profile));
     public InstallState Owing(string profile) => Owes(profile) ? this : this with { Unproven = [.. Unproven ?? [], profile] };
     public InstallState Proved(string profile) => this with { Unproven = [.. (Unproven ?? []).Where(p => !Reconcile.SameProfile(p, profile))] };
+    // Room for a new debt in a full record: nothing proves a stopped profile's, and kept they would refuse every repair
+    // (#10799). Only as many as the record is over are dropped, oldest first, and only of profiles not listed: a profile
+    // missing from one look (a glitch in what was observed) keeps its debt while there is room for it.
+    public InstallState Fitting(IReadOnlyList<string> profiles)
+    {
+        var over = (Unproven?.Count ?? 0) - InstallStateFile.MostOwedProofs;
+        if (over <= 0) { return this; }
+        var kept = new List<string>();
+        foreach (var p in Unproven!)
+        {
+            if (over > 0 && !profiles.Any(listed => Reconcile.SameProfile(p, listed))) { over--; continue; }
+            kept.Add(p);
+        }
+        return this with { Unproven = kept };
+    }
 
     // A release that failed its proof this many times is not switched to again by itself...
     public const int FailedProofLimit = 3;

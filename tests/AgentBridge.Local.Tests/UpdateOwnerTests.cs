@@ -60,4 +60,18 @@ public sealed class UpdateOwnerTests : IDisposable
         Directory.CreateDirectory(Path.Combine(root, "as-a-folder", UpdateOwner.FileName));
         Assert.False(UpdateOwner.Supervisor(Path.Combine(root, "as-a-folder")));
     }
+
+    // #8403: a host asks from the folder it runs in, the old in-place folder or a slot; a build run anywhere else (Copilot on
+    // #8507: a bin\Debug two levels down, say) is in no installation, so no switch file can turn its hand-over on.
+    [Theory]
+    [InlineData("current", true)]
+    [InlineData("CURRENT/", true)]
+    [InlineData("slots/0.1.2-abc", true)]
+    [InlineData("slots/0.1.2-abc/", true)]
+    [InlineData("bin/Debug", false)]
+    [InlineData("tools/0.1.2", false)]
+    [InlineData("slots", false)]
+    [InlineData("slots/a/b", false)]
+    public void A_payload_folder_is_in_the_installation_above_it_only_as_current_or_a_slot(string payload, bool installed) =>
+        Assert.Equal(installed ? Path.GetFullPath(root) : null, UpdateOwner.RootOf(Path.Combine(root, payload)));
 }

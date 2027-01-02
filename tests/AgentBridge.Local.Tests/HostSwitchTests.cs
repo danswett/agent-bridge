@@ -15,7 +15,7 @@ public sealed class HostSwitchTests : IDisposable
 
     public void Dispose() => Directory.Delete(root, recursive: true);
 
-    string Path_ => InstallStateFile.SwitchPath(root, "default", byHost: true)!;
+    string Path_ => InstallStateFile.ProfilePath(root, "host-switch", "default", ".host")!;
     void After(double seconds) => clock.Advance(TimeSpan.FromSeconds(seconds));
 
     // Read behind the caller, like every write and every log line: waited for here so each test starts from a known record.
