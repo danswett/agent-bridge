@@ -1541,7 +1541,7 @@ async Task<int> ServeAsync(HostHandover handover)
             PipeAnswers = ct => local is null ? Task.FromResult(false) : SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct),
             Pass = source.CaptureStopSafety, Fresh = source.SearchAfreshAsync, Headless = hostInbox.Owns, KeeperSessions = () => [.. headless.Channels.Connected().Select(headless.Named).OfType<string>()],
             Relay = () => control.RelayNow.State, StoreFault = () => hostInbox.Attention,
-            CutSends = () => typedSends.Previous() is { IsCompletedSuccessfully: true } read ? read.Result : [],
+            CutSends = () => typedSends.Previous() is { IsCompleted: true } read ? (read.IsCompletedSuccessfully ? read.Result : []) : null,
         }, Log, stop.Token);
     }
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");

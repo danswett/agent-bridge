@@ -296,6 +296,7 @@ public sealed class TypedSendMarksTests : IDisposable
     [Theory]
     [InlineData("{\"sends\":[{\"pid\":")]
     [InlineData("{\"sends\":[{\"pid\":7,\"sessions\":[],\"at\":\"not a time\"}]}")]
+    [InlineData("{\"sends\":[{\"pid\":7,\"sessions\":[],\"at\":5}]}")] // Copilot on #10798: a number is no time either
     public async Task Marks_that_cannot_be_read_are_said_to_be_unknown_and_removed(string text)
     {
         File.WriteAllText(Mark, text);

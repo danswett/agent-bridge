@@ -26,8 +26,9 @@ sealed record ProofInputs
     public required Func<IReadOnlyCollection<string>> KeeperSessions { get; init; }
     public required Func<RelayState> Relay { get; init; }
     public Func<string?> StoreFault { get; init; } = () => null;
-    // The typed sends the last host was ended in (TypedSendMarks.Previous), once read; said, never required.
-    public Func<IReadOnlyList<CutSend>> CutSends { get; init; } = () => [];
+    // The typed sends the last host was ended in (TypedSendMarks.Previous); null while that read is still running, and the report
+    // is not final until it is in, within its 20 s (Copilot on #10798: the file is gone once read, so a later read has nothing).
+    public Func<IReadOnlyList<CutSend>?> CutSends { get; init; } = () => [];
     public Func<(int Pid, long Started)> Self { get; init; } = () => { using var self = System.Diagnostics.Process.GetCurrentProcess(); return (self.Id, HostStart.Of(self.StartTime)); };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     // Where the two store reads run, off the look. The tests run them inline, so each has landed by the next look.
@@ -72,7 +73,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         return said with { Relay = host.Relay(), PipeAnswered = said.PipeAnswered || onThePipe };
     }
 
-    IReadOnlyList<CutSend> Cut()
+    IReadOnlyList<CutSend>? Cut()
     {
         try { return host.CutSends(); }
         catch (Exception e) when (e is not OutOfMemoryException) { return []; }
@@ -159,9 +160,10 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 if (unresolved.Count > HostProof.MostUnresolved)
                 { unresolved = [.. unresolved.Take(HostProof.MostUnresolved - 1), $"and {unresolved.Count - HostProof.MostUnresolved + 1} more"]; }
                 left = Within - time.GetElapsedTime(began);
-                var final = left <= TimeSpan.Zero || (pipe && pass is not null && keepersIn && awaited.Length == 0 && unsure.Length == 0);
+                var cut = Cut();
+                var final = left <= TimeSpan.Zero || (pipe && pass is not null && keepersIn && awaited.Length == 0 && unsure.Length == 0 && cut is not null);
                 var proof = new HostProof(host.Version, current.Folder, host.Profile, current.Pid, current.Started, time.GetUtcNow(), final, pipe, serving,
-                    pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved, Cut());
+                    pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved, cut ?? []);
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
                 var now = Said(proof);
                 if (now != last) { last = now; Volatile.Write(ref current, proof); }

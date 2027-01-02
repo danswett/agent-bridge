@@ -25,7 +25,7 @@ public sealed class ProofReportTests : IDisposable
     string? fault, throws;
     ManualResetEventSlim? blocked;
     TaskCompletionSource? fresh;
-    IReadOnlyList<CutSend> cut = [];
+    IReadOnlyList<CutSend>? cut = [];
 
     public void Dispose() => Directory.Delete(root, recursive: true);
 
@@ -370,10 +370,10 @@ public sealed class ProofReportTests : IDisposable
     public async Task The_sends_the_last_host_was_ended_in_are_in_the_proof_and_its_file()
     {
         writes = true;
-        cut = [new(7, ["1a2b3c4d"], null)];
+        cut = null; // Copilot on #10798: not read yet, so the report does not go final without them
 
         var report = Report();
-        await RunAsync(report);
+        await RunAsync(report, during: () => cut = [new(7, ["1a2b3c4d"], null)]);
 
         Assert.Equal(7, Assert.Single(report.Now().CutSends!).Pid);
         Assert.Equal("1a2b3c4d", Assert.Single(Assert.Single(InstallStateFile.ReadProof(root, Seen)!.CutSends!).Sessions));

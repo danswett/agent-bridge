@@ -97,7 +97,8 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
         // Copilot on #8508: a time that is not one (FormatException from UtcTimeConverter) is an unreadable mark too.
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or NotSupportedException or FormatException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or NotSupportedException or FormatException
+            or ArgumentException or InvalidOperationException)
         {
             lines.Add($"the last host's typed-send marks could not be read ({e.GetType().Name}); whether it was ended while typing is not known");
         }
