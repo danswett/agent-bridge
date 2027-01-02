@@ -71,13 +71,15 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
         var failure = counted.FailedProofs.FirstOrDefault(p => p.Version == current.Version);
         if (failure is not null && InstallStateFile.Rechecked(root, current, failure)) { return; }
         var verifies = InstallStateFile.Reverify(root, current);
-        if (failure is not null && verifies is not null) { InstallStateFile.MarkRechecked(root, current, failure); }
+        // Marked only once nothing is left to do for this failure: a verification that could not be removed is tried again.
+        var done = verifies == true || verifies == false && InstallStateFile.ForgetVerification(root, current);
+        if (failure is not null && done) { InstallStateFile.MarkRechecked(root, current, failure); }
         switch (verifies)
         {
             case false:
-                log(InstallStateFile.ForgetVerification(root, current)
+                log(done
                     ? $"supervisor: the folder of {current.Version} no longer matches its verification, which is removed so the folder is not started again"
-                    : $"supervisor: the folder of {current.Version} no longer matches its verification, which could not be removed");
+                    : $"supervisor: the folder of {current.Version} no longer matches its verification, which could not be removed; the next look tries again");
                 break;
             case null:
                 log($"supervisor: the folder of {current.Version} could not be read to check it again");

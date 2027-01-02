@@ -170,6 +170,20 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.IsType<Step.StartHost>(Look(machine));
         Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
     }
+
+    // A verification that could not be removed is not marked checked: the next look checks and removes it, and the held
+    // Current is prepared without waiting for its hold to end. (Only Windows refuses the delete of a file held open.)
+    [Fact]
+    public void A_stale_verification_that_could_not_be_removed_is_removed_by_a_later_look()
+    {
+        Payload(Works, "a file differs");
+        var machine = OnlyWorks(held: true);
+        using (new FileStream(Path.Combine(root, Works.Folder) + ".verified.json", FileMode.Open, FileAccess.Read, FileShare.Read))
+        { Assert.IsType<Step.StartHost>(Look(machine)); }
+
+        Assert.Contains(new Step.Prepare(Works), new[] { Look(machine), Look(machine) });
+    }
+
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()
