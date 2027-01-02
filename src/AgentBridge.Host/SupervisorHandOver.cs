@@ -31,7 +31,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     int leaving;
 
     // The switch file, read at each ask and never cached: it alone decides, at the moment of asking.
-    public static bool Owns(string payload) => UpdateOwner.RootOf(payload) is { } root && UpdateOwner.Supervisor(root);
+    public static bool Owns(string payload) => ProofReport.SupervisorRoot(payload) is not null;
 
     // Null only where the installation is not the supervisor's: the caller then answers as a host without this op.
     // Never throws, and nothing in it waits. Once accepted, the switch file is not read again (Q43): a host already leaving

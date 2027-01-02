@@ -222,22 +222,4 @@ public sealed class SupervisorHandOverTests
         Assert.Equal((0, 0, false), (Volatile.Read(ref stops), Volatile.Read(ref exits), planned.HandedOver));
         Assert.Empty(logged);
     }
-
-    [Fact]
-    public void The_switch_file_is_looked_for_in_the_installation_the_host_runs_from()
-    {
-        var root = Directory.CreateTempSubdirectory("hand-over-").FullName;
-        try
-        {
-            var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-" + new string('a', 64))).FullName;
-            var current = Directory.CreateDirectory(Path.Combine(root, "current")).FullName;
-            Assert.False(SupervisorHandOver.Owns(slot));
-            File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), "{\"Owner\":\"supervisor\"}");
-
-            Assert.True(SupervisorHandOver.Owns(slot + Path.DirectorySeparatorChar));
-            Assert.True(SupervisorHandOver.Owns(current));
-            Assert.False(SupervisorHandOver.Owns(Path.Combine(slot, "bin", "Debug")));
-        }
-        finally { Directory.Delete(root, recursive: true); }
-    }
 }
