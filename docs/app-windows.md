@@ -1530,7 +1530,7 @@ writes it yet, and what does will run only where `update-owner.json` names the s
 
 **Where.** Beside the install record and the host's proof, one per profile:
 `<root>\host-switch.<profile>.json` (the last switch, replaced whole by a rename) and
-`host-switch.<profile>.history.json` (the last 50, oldest first). A machine with no
+`host-switch.<profile>.history.json` (the last 50, oldest first), each dot in the profile's name written as `~` (#10807). A machine with no
 installation (a build folder) has none. (`SwitchRecord` in `AgentBridge.Local/Updates`.)
 
 **The numbers.** *Host away* is the old host gone (`exited`) to the new one serving: the
