@@ -126,6 +126,22 @@ public sealed class SupervisorHandOverTests
         Assert.Equal(1, Volatile.Read(ref exits));
     }
 
+    // Q43: a second ask no longer reads the switch file, so a file changed or unreadable after the first answers "already
+    // leaving" with what is left, never "unknown op" from a host that is leaving.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_second_ask_answers_leaving_whatever_the_switch_file_now_says(bool unreadable)
+    {
+        var handOver = new SupervisorHandOver(() => owns ? true : unreadable ? throw new IOException("switch file") : false,
+            _ => Task.FromResult(true), () => { }, () => { }, time, logged.Add);
+        Assert.NotNull(handOver.Accept());
+        time.Advance(TimeSpan.FromMilliseconds(400));
+        owns = false;
+
+        Assert.Equal(new HandOverResult(true, 2100), handOver.Accept());
+        Assert.Contains("handing over: asked again; already leaving", logged);
+    }
     // A stop that hangs, throws, or a close that never answers: the host said it was leaving, and it leaves.
     [Theory]
     [InlineData("close-hangs")]
