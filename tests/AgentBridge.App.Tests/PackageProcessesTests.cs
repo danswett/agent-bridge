@@ -92,6 +92,34 @@ public sealed class PackageProcessesTests
         }
         finally { Directory.Delete(install, recursive: true); }
     }
+
+    // #10773: the root entry that started the updating app stays running beside it; it is that app's launcher, not another app.
+    [Fact]
+    public void The_root_entry_that_launched_the_updating_app_is_not_another_app_but_any_other_still_is()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "AgentBridge.exe");
+            var started = DateTimeOffset.UnixEpoch.AddHours(1);
+            PackageProcesses.Observed root = new(8688, "AgentBridge", image, $"\"{image}\" --background") { StartedAt = started };
+            var own = Process(9392, "AgentBridge", "--background") with { Image = Path.Combine(current, "AgentBridge.exe") };
+
+            Assert.Empty(PackageProcesses.Apps(current, 9392, [root, own], launcher: (8688, started)));
+            // A second real app of the profile still refuses.
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own, own with { Pid = 9500 }], launcher: (8688, started)));
+            // A root entry that started another (older) app, or whose pid was since given to another process, still refuses.
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own], launcher: (7000, started)));
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own], launcher: (8688, started.AddSeconds(-5))));
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own], launcher: null));
+            // Only a stable root entry is a launcher: a payload app that started this one is another app.
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root with { Image = Path.Combine(current, "AgentBridge.exe") }, own], launcher: (8688, started)));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
     [Fact]
     public void The_installations_other_apps_are_read_by_profile_and_one_that_cannot_be_asked_is_null()
     {

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Local;
 using AgentBridge.Transport;
 
 namespace AgentBridge.App.Core;
@@ -96,9 +97,13 @@ public static partial class PackageProcesses
 
     // #7004: the profiles of this installation's other running apps, by their own command line;
     // null for one that cannot be looked at or is a demo, which no update may ask to quit.
-    public static IReadOnlyList<string?> Apps(string appFolder, int ownApp) => Apps(appFolder, ownApp, Running());
+    public static IReadOnlyList<string?> Apps(string appFolder, int ownApp) => Apps(appFolder, ownApp, Running(), Launcher(ownApp));
 
-    internal static IReadOnlyList<string?> Apps(string appFolder, int ownApp, IEnumerable<Observed> running)
+    // The process that started app, as its ancestry proves it: a parent started no later than its child (ProcessChain).
+    static (int Pid, DateTimeOffset Started)? Launcher(int app) =>
+        ProcessChain.Of(app) is [_, { StartedAt: { } at } parent, ..] ? (parent.Id, at) : null;
+
+    internal static IReadOnlyList<string?> Apps(string appFolder, int ownApp, IEnumerable<Observed> running, (int Pid, DateTimeOffset Started)? launcher = null)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
         // An app started from the installation's stable root entry (#6636, D2) is one of them too.
@@ -109,6 +114,10 @@ public static partial class PackageProcesses
             if (p.Pid == ownApp || p.Name != "AgentBridge") { continue; }
             if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
                 && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
+            // #10773: the root entry that started this app waits on it (StableEntryMode) and ends with it; it is this
+            // app's launcher, not another app. Only that generation of that pid, and only from the stable root.
+            if (launcher is { } l && p.Pid == l.Pid && p.StartedAt == l.Started && p.Image is not null
+                && stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
             var profile = Profile(p.CommandLine, "app", out var demo);
             apps.Add(p.Image is null || p.StartedAt is null || demo ? null : profile);
         }
