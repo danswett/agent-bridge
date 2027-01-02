@@ -222,4 +222,21 @@ public sealed class ChiefWakeTests : IDisposable
         stuck.Pass();
         Assert.Equal(1, cancels);
     }
+
+    // #10771: a wake the keeper holds for good (or cannot run) is not behind the turn (KeeperDrain.Backlog), so it is not excluded either.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_wake_held_for_good_is_not_excluded_from_the_turns_backlog()
+    {
+        using var inbox = new HostInbox(Path.Combine(folder, "inbox"), () => "acct", () => time.GetUtcNow());
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.SetOwner(Chief, AgentBridge.Inbox.Store.InputOwner.Legacy, AgentBridge.Inbox.Store.InputOwner.Inbox));
+        using var delivery = new HostInboxDelivery(inbox, () => "acct", () => null, (_, _) => Task.FromResult(true), () => time.GetUtcNow(), log.Add);
+        var request = Guid.NewGuid();
+        await delivery.ReplyAsync(new() { Id = Chief, Request = request.ToString(), Text = ChiefWake.Text(time.GetUtcNow(), 15),
+            Sender = new AgentBridge.Protocol.DeliverySender(ChiefWake.Sender) }, null, default);
+        Assert.Equal(1, ChiefWake.WakesHeld(store, Chief));
+        var (receipt, revision, _) = store.Outcome(request)!.Value;
+        Assert.Null(store.Transition(request, revision, receipt with { Reason = AgentBridge.Inbox.Host.InboxHost.Held + "revision-limit" }));
+        Assert.Equal(0, ChiefWake.WakesHeld(store, Chief));
+    }
 }

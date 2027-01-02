@@ -76,9 +76,12 @@ internal sealed class ChiefWake(TimeProvider time, Action<string>? log = null)
     // restart): host mail (sender agent-bridge-host) whose words are a wake's. Read by the stuck-turn cancel, which never counts them.
     internal const string Sender = "agent-bridge-host";
     internal static int WakesHeld(InboxStore store, string session) =>
-        store.Waiting(session).Count(w => w.Verb == Verb.Append && store.Load(w.Op) is { Origin: { Kind: OriginKind.Agent, Session: Sender } } e
+        store.Waiting(session).Count(w => w.Verb == Verb.Append && Behind(w.Reason) && store.Load(w.Op) is { Origin: { Kind: OriginKind.Agent, Session: Sender } } e
             && e.Fields.ContentType == "text/plain" && Encoding.UTF8.GetString(e.Fields.Payload.Span) is var text
             && text.StartsWith("WAKE ", StringComparison.Ordinal) && text.Contains(" PT (host chiefWake every ", StringComparison.Ordinal));
+    // As KeeperDrain.Backlog counts a turn's held mail: one held for good or unsupported is not behind it, so it is not excluded either.
+    static bool Behind(string? why) => why is null || !why.StartsWith(AgentBridge.Inbox.Host.InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal);
+
     internal static string Text(DateTimeOffset now, int minutes) =>
         $"WAKE {Pacific(now):HH\\:mm} PT (host chiefWake every {minutes} min): check releases, open PRs, reviewers, host health; update the owner.";
 

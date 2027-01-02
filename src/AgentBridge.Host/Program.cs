@@ -1267,8 +1267,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // #10771: the Chief wakes still queued in a session's inbox are held behind its turn, but never make it stuck.
     stuckTurns.HostWakesHeld = session =>
     {
-        try { return hostInbox.OrCreate() is { } store ? ChiefWake.WakesHeld(store, session) : 0; }
-        catch (Exception e) when (e is not OutOfMemoryException) { return 0; }
+        // Uncounted (no store, or a read failed) is null: no cancel then.
+        try { return hostInbox.OrCreate() is { } store ? ChiefWake.WakesHeld(store, session) : null; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     };
     _ = chiefWake.RunAsync(stop.Token);
     Log(settings.LoadStatus);

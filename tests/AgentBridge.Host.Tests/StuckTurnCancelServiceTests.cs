@@ -153,4 +153,22 @@ public sealed class StuckTurnCancelServiceTests
         rig.Turn = null;
         Assert.Null(rig.Service.Pass());
     }
+
+    // #10771: while the Chief wakes held behind a turn cannot be counted, nothing is cancelled, and the hold starts again once they can be.
+    [Fact]
+    public void A_turn_whose_held_wakes_cannot_be_counted_is_never_cancelled()
+    {
+        var rig = new Rig();
+        int? wakes = null;
+        rig.Service.HostWakesHeld = _ => wakes;
+        rig.After(TimeSpan.Zero);
+        rig.After(StuckTurnCancelService.Hold + TimeSpan.FromMinutes(5));
+        Assert.Empty(rig.Cancels);
+        wakes = 0;
+        rig.After(TimeSpan.Zero);
+        rig.After(StuckTurnCancelService.Hold - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Cancels);
+        rig.After(TimeSpan.FromSeconds(1));
+        Assert.Single(rig.Cancels);
+    }
 }
