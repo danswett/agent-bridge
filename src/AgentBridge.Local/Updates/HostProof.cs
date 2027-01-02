@@ -14,12 +14,14 @@ namespace AgentBridge.Local.Updates;
 // and the process (Pid and Started, as HostSeen has them: a file an earlier host left is not this one's proof).
 // Required to be serving: PipeAnswered, StoresOpen, Reattached.
 // Reported and never required: Relay; Sessions and Keepers (counts); Unresolved (what is not back yet, by name); Final
-// (this report will not change again). The hand-over's cut typed sends (#8508) join it in their own slice; a reader from
-// before then ignores them, as it ignores every member it does not know.
+// (this report will not change again); CutSends, the typed sends the last host was ended in (TypedSendMarks), at most
+// MostCutSends. A reader from before CutSends ignores them, as it ignores every member it does not know.
 public sealed record HostProof(string Version, string? Folder, string Profile, int Pid, long Started, DateTimeOffset At, bool Final,
-    bool PipeAnswered, bool StoresOpen, bool Reattached, RelayState Relay, int Sessions, int Keepers, IReadOnlyList<string> Unresolved)
+    bool PipeAnswered, bool StoresOpen, bool Reattached, RelayState Relay, int Sessions, int Keepers, IReadOnlyList<string> Unresolved,
+    IReadOnlyList<CutSend>? CutSends = null)
 {
     public const int MostUnresolved = 32;
+    public const int MostCutSends = 16;
 
     public Proof ToProof() => new(PipeAnswered, StoresOpen, Reattached, Relay == RelayState.Connected, Unresolved);
 
@@ -88,7 +90,8 @@ public static partial class InstallStateFile
         {
             if (ProofPath(root, host.Profile) is not { } path || Bytes(path, Limit, out _) is not { } bytes
                 || JsonSerializer.Deserialize<HostProof>(bytes, ProtocolJson.Options) is not { } read || !read.Names(host)) { return null; }
-            return read with { Unresolved = [.. (read.Unresolved ?? []).OfType<string>().Take(HostProof.MostUnresolved)] };
+            return read with { Unresolved = [.. (read.Unresolved ?? []).OfType<string>().Take(HostProof.MostUnresolved)],
+                CutSends = [.. (read.CutSends ?? []).OfType<CutSend>().Take(HostProof.MostCutSends)] };
         }
         // A timestamp the converter cannot parse throws Format, Argument or InvalidOperation, not Json.
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or FormatException or ArgumentException

@@ -26,6 +26,8 @@ sealed record ProofInputs
     public required Func<IReadOnlyCollection<string>> KeeperSessions { get; init; }
     public required Func<RelayState> Relay { get; init; }
     public Func<string?> StoreFault { get; init; } = () => null;
+    // The typed sends the last host was ended in (TypedSendMarks.Previous), once read; said, never required.
+    public Func<IReadOnlyList<CutSend>> CutSends { get; init; } = () => [];
     public Func<(int Pid, long Started)> Self { get; init; } = () => { using var self = System.Diagnostics.Process.GetCurrentProcess(); return (self.Id, HostStart.Of(self.StartTime)); };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     // Where the two store reads run, off the look. The tests run them inline, so each has landed by the next look.
@@ -45,7 +47,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
     // What a proof says, apart from when: a look publishes a proof only when this changes. Each value is delimited, so no two
     // different proofs (21 sessions and 3 keepers, 2 and 13) say the same (#10780 review).
     internal static string Said(HostProof proof) => string.Join('\u001f', new object[] { proof.Final, proof.PipeAnswered, proof.StoresOpen,
-        proof.Reattached, proof.Relay, proof.Sessions, proof.Keepers, proof.Unresolved.Count }.Concat(proof.Unresolved));
+        proof.Reattached, proof.Relay, proof.Sessions, proof.Keepers, proof.Unresolved.Count, proof.CutSends?.Count ?? 0 }.Concat(proof.Unresolved));
 
     // #8403's bound: the supervisor gives a new host this long to prove itself (HostSwitcher.ProofWithin, #9510).
     public static readonly TimeSpan Within = TimeSpan.FromSeconds(20);
@@ -68,6 +70,12 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
     {
         var said = Volatile.Read(ref current);
         return said with { Relay = host.Relay(), PipeAnswered = said.PipeAnswered || onThePipe };
+    }
+
+    IReadOnlyList<CutSend> Cut()
+    {
+        try { return host.CutSends(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return []; }
     }
 
     public static ProofReport Start(ProofInputs host, Action<string> log, CancellationToken stopping)
@@ -153,7 +161,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 left = Within - time.GetElapsedTime(began);
                 var final = left <= TimeSpan.Zero || (pipe && pass is not null && keepersIn && awaited.Length == 0 && unsure.Length == 0);
                 var proof = new HostProof(host.Version, current.Folder, host.Profile, current.Pid, current.Started, time.GetUtcNow(), final, pipe, serving,
-                    pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved);
+                    pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved, Cut());
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
                 var now = Said(proof);
                 if (now != last) { last = now; Volatile.Write(ref current, proof); }

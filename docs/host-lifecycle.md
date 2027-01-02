@@ -383,7 +383,8 @@ each kind of failure is said once in the log. The next host reads the file once 
 it starts, off the path to serving, removes it, and says for each mark
 `a typed message to session <id> may not have arrived: the host before this one ended while typing it (begun <UTC date
 and time>)`, so an old file does not read as recent; a mark with no time says `begun at a time not known`. The
-report is logged off the read, so a log that hangs neither keeps the file nor holds this host's marks. "May": the
+report is logged off the read, so a log that hangs neither keeps the file nor holds this host's marks. The same sends are
+in this start's proof (`cutSends` in `host.proof` and its file), for the supervisor to show. "May": the
 worker is a process of its own and can finish after its host has gone. Marks are written and read only where
 `update-owner.json` names the supervisor; they survive the process being ended, not a power cut.
 It runs only where `update-owner.json` in the installation's root names the supervisor, read at each ask; elsewhere the
