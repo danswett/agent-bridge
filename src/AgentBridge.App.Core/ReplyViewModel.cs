@@ -245,6 +245,12 @@ public sealed class ReplyViewModel : Observable
     // failed and keeps what it sent to send again.
     public bool HasDraft => text.Length > 0 || Attachments.Count > 0 || Busy
         || sent is not null && deliveries.Get(Key)?.State == DeliveryState.Failed;
+    // For a restart (IdleRelaunch.Carry): a file still on its way in, and a failed reply kept to send again.
+    internal bool Preparing => Busy;
+    internal bool Failed => sent is not null && deliveries.Get(Key)?.State == DeliveryState.Failed;
+    // The words and files of the reply last sent from this box, while it is on its way or failed.
+    internal string? SentText => sent?.Text;
+    internal int SentFiles => sent?.Files.Count ?? 0;
     // A replaced box counts while a file is still on its way into it; a finished one comes here (AddAsync).
     bool Busy => preparing > 0 || ingesting > 0 || replaced.Any(r => r.Busy);
     // Files being made ready for this box, here or in a box it replaced, which still come here.
