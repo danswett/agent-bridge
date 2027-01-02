@@ -17,19 +17,23 @@ public static partial class InstallStateFile
     // an installation not yet converted, which runs from current\.
     public static InstallState? Adopt(string root, string? runningFolder = null)
     {
-        try
-        {
-            if (Pointer(root) is { } pointed) { return pointed; }
-            var folders = VerifiedFolders(root);
-            if (folders.Count == 0) { return null; }
-            var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
-            var newest = folders[^1];
-            return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
-                VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
-            or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
-        { return null; }
+        try { return Adopted(root, runningFolder); }
+        catch (Exception e) when (Unreadable(e)) { return null; }
+    }
+
+    static bool Unreadable(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+        or InvalidOperationException or NotSupportedException or System.Security.SecurityException;
+
+    // Adopt, except that folders that could not be listed throw rather than read as none.
+    static InstallState? Adopted(string root, string? runningFolder = null)
+    {
+        if (Pointer(root) is { } pointed) { return pointed; }
+        var folders = VerifiedFolders(root);
+        if (folders.Count == 0) { return null; }
+        var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
+        var newest = folders[^1];
+        return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
+            VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
     }
 
     static bool SameFolder(string root, string folder, string other) => string.Equals(
@@ -62,33 +66,107 @@ public static partial class InstallStateFile
     }
 
     // Oldest first. A folder counts when SlotPointer.Remember left its verification beside it: that is written only
-    // after every file was checked against the package. Whether it still verifies is for whoever starts it.
-    static List<VersionRef> VerifiedFolders(string root)
+    // after every file was checked against the package. Whether it still verifies is for whoever starts it. More
+    // folders than are read is an IOException, not the first ones: orphans listed first could hide current's, and a
+    // caller would decide (and write) a return from a partial list (Q36 on #10399).
+    internal static List<VersionRef> VerifiedFolders(string root)
     {
         var slots = Path.Combine(root, "slots");
         if (Linked(slots) || !Directory.Exists(slots)) { return []; }
-        return [.. Directory.EnumerateDirectories(slots).Take(MostFolders).Where(d => !Linked(d))
+        var listed = Directory.EnumerateDirectories(slots).Take(MostFolders + 1).ToList();
+        if (listed.Count > MostFolders) { throw new IOException($"more than {MostFolders} folders in slots"); }
+        return [.. listed.Where(d => !Linked(d))
             .Select(d => VersionRef.FromFolderName(Path.GetFileName(d)))
             .OfType<VersionRef>()
             .Where(f => Path.Combine(slots, Path.GetFileName(f.Folder) + ".verified.json") is var kept && !Linked(kept) && new FileInfo(kept) is { Exists: true, Length: > 0 and <= 1 << 20 })
             .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)))];
     }
 
+    // #10783: a kept verification says the folder verified once, not that it still does. This checks it again with a
+    // launch's own checks (SlotVerification), so it refuses exactly what a launch refuses (Q43 on #10800). The target
+    // must have the shape a launch accepts (SlotLayout's copy of CheckReference) and name this folder; the record holds
+    // no pointer target to compare it with, so the package must be there too, from which a launch could repair. False
+    // when any of that would be refused; null when it could not be read to tell, which is no reason to drop anything.
+    internal static bool? Reverify(string root, VersionRef version)
+    {
+        var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
+        var verifiedFile = folder + ".verified.json";
+        var held = new List<IDisposable>();
+        try
+        {
+            SlotVerification.NoLinks(verifiedFile);
+            if (Bytes(verifiedFile, 1 << 20, out _) is not { } bytes
+                || JsonSerializer.Deserialize<KeptVerification>(new MemoryStream(bytes), KeptJson) is not { } kept
+                || !SlotVerification.Usable(kept.PackageLength, kept.Files, kept.Required)
+                || kept.Target is not { ValueKind: JsonValueKind.Object } target || SlotLayout.SlotName(target) is not { } name
+                || !Reconcile.SameFolder("slots/" + name, version.Folder) || !SlotLayout.Bound(target, name)) { return false; }
+            // One read of the pointer serves both checks: a second could name what the first did not (Q42 on #10800).
+            var pointed = SlotLayout.PointerTarget(root, name);
+            if (pointed is { } launch && !JsonElement.DeepEquals(launch, target)) { return false; }
+            SlotVerification.NoLinks(folder);
+            if (!Directory.Exists(folder)) { return false; }
+            var packagePath = Path.Combine(root, Text(target, "Package")!.Replace('/', Path.DirectorySeparatorChar));
+            SlotVerification.NoLinks(packagePath);
+            // A lost package is accepted as a launch accepts it only when the pointer's target vouches for the receipt.
+            var package = SlotVerification.Package(packagePath, kept.PackageLength, verifiedFile, held.Add);
+            if (package == SlotVerification.PackageSeen.Differs || package == SlotVerification.PackageSeen.Lost && pointed is null) { return false; }
+            SlotVerification.CheckFiles(folder, kept.Files, kept.Required, held.Add);
+            return true;
+        }
+        // A malformed target (a lone surrogate GetString cannot decode) is a mismatch, as SlotLayout.NamedEntries reads it.
+        catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException) { return false; }
+        catch (Exception e) when (Unreadable(e)) { return null; }
+        finally { held.ForEach(h => h.Dispose()); }
+    }
+
+    // SlotPointer's Verified, read as Recall reads it, with the target left as it is written.
+    sealed record KeptVerification(JsonElement Target, long PackageLength, SlotVerification.VerifiedFile[] Files, string[] Required);
+    static readonly JsonSerializerOptions KeptJson = new() { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true };
+
+    // The verification Reverify found no longer matching is dropped, so the next look sees the folder as not verified
+    // and prepares it again. False when it could not be.
+    internal static bool ForgetVerification(string root, VersionRef version)
+    {
+        try { File.Delete(Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar)) + ".verified.json"); return true; }
+        catch (Exception e) when (Unreadable(e)) { return false; }
+    }
+
+    // Which counted failure of which folder was last checked again, beside the record: a held Current whose start keeps
+    // being refused is hashed once for that failure, not on every look. Lost or damaged, it is checked once more.
+    const string RecheckedFileName = "rechecked.txt";
+
+    static string RecheckKey(VersionRef version, FailedProof failure) =>
+        $"{version.Folder} {failure.Count} {failure.LastAt.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
+    internal static bool Rechecked(string root, VersionRef version, FailedProof failure)
+    {
+        try { return Bytes(Path.Combine(root, RecheckedFileName), 1024, out _) is { } bytes && System.Text.Encoding.UTF8.GetString(bytes) == RecheckKey(version, failure); }
+        catch (Exception e) when (Unreadable(e)) { return false; }
+    }
+
+    internal static void MarkRechecked(string root, VersionRef version, FailedProof failure)
+    {
+        var path = Path.Combine(root, RecheckedFileName);
+        try { if (!Linked(path)) { File.WriteAllText(path, RecheckKey(version, failure)); } }
+        catch (Exception e) when (Unreadable(e)) { }
+    }
+
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
-    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws: a root that is no path
-    // names no folder, so nothing may run from it.
+    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws: a root that is no path,
+    // or version folders that could not all be listed, names no folder, so nothing may run from it.
     public static IReadOnlyList<string> NamedFolders(string root)
     {
         try
         {
-            var state = Read(root).State ?? Adopt(root);
+            var state = Read(root).State ?? Adopted(root);
             return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
                 : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
                     .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
         }
-        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException or UnauthorizedAccessException)
+        catch (Exception e) when (Unreadable(e))
         {
             return [];
         }
