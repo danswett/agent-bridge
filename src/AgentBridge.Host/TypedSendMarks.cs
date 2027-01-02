@@ -16,9 +16,8 @@ namespace AgentBridge.Host;
 // (the worker is its own process and can outlive the host), which is why the words are "may not".
 //
 // Bounded and self-clearing: one small file of the sends in flight now (seldom more than one: there is one typing slot),
-// removed when there are none. It never refuses a send, and holds one for
-// WriteWithin at most: a failure is said once and typed over. It survives the process being ended, which is the case it
-// is for; it is not flushed to the disk, so not a power cut.
+// removed when there are none. It never refuses a send, and holds one for WriteWithin at most: a failure is said and typed
+// over. It survives the process being ended, which is the case it is for; it is not flushed to the disk, so not a power cut.
 // Dark: nothing is written unless the installation is the supervisor's, because only a hand-over ends a host mid-send.
 internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, Func<int, IEnumerable<string>> sessionsOf, TimeProvider time, Action<string> log)
 {
@@ -164,6 +163,8 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             var mark = await marks.BeginAsync(processId).ConfigureAwait(false);
+            // Q43: cancelled while marking, no worker starts and the mark goes; failed as WorkerInjector fails a pre-start cancel.
+            if (cancellationToken.IsCancellationRequested) { marks.End(mark); throw new InjectorWorkerException(new OperationCanceledException(cancellationToken), Task.CompletedTask); }
             InjectionResult result;
             try { result = await inner.InjectAsync(processId, plan, cancellationToken).ConfigureAwait(false); }
             catch (InjectorWorkerException e) { marks.End(mark, e.Exited); throw; } // any other: whether a worker types on is not known
