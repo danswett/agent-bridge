@@ -38,10 +38,12 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     // answers so, whatever the file says now.
     public HandOverResult? Accept()
     {
-        bool leavingAlready;
-        lock (sync) { leavingAlready = accepted is not null; }
-        try { if (!leavingAlready && !supervisorOwns()) { return null; } }
-        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+        bool owned;
+        lock (sync) { owned = accepted is not null; }
+        try { owned = owned || supervisorOwns(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { owned = false; }
+        // Copilot on #10795: looked at again, for an ask accepted while this one read the switch file.
+        if (!owned) { lock (sync) { if (accepted is null) { return null; } } }
         bool first;
         TimeSpan left;
         lock (sync)
@@ -52,17 +54,17 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
             // and does not start it again: asking twice must not buy more time.
             deadline ??= time.CreateTimer(_ => exit(), null, LeaveWithin, Timeout.InfiniteTimeSpan);
             left = LeaveWithin - time.GetElapsedTime(accepted.Value);
-            // Copilot on #8507: shut with the ask, before the answer may stall on the pipe; LeaveAsync waits for the rest. Under
-            // this lock so a second ask cannot close twice. The close takes PlannedStops' and the gate's locks and also runs
-            // their callbacks (the lane pump's stop, a waiting restart's cancellation, a revoked lease's expiry, queued to the
-            // pool); none of them calls back here.
-            if (first)
-            {
-                try { closing = closeToNewWork(Grace); }
-                catch (Exception e) when (e is not OutOfMemoryException) { closing = Task.FromException<bool>(e); }
-                // The answer's callback normally leaves; if the write stalls, this leaves without it (LeaveAsync runs once).
-                headStart = time.CreateTimer(_ => _ = LeaveAsync(), null, HeadStart, Timeout.InfiniteTimeSpan);
-            }
+            // The answer's callback normally leaves; if the write stalls, this leaves without it (LeaveAsync runs once). Armed
+            // before the close (Copilot on #10795): a close blocked in its own callbacks must not keep the stop back.
+            if (first) { headStart = time.CreateTimer(_ => _ = LeaveAsync(), null, HeadStart, Timeout.InfiniteTimeSpan); }
+        }
+        // Copilot on #8507: shut with the ask, before the answer may stall on the pipe; LeaveAsync waits for the rest. Only the
+        // first ask closes, and outside this lock: the close takes PlannedStops' and the gate's locks and runs their callbacks
+        // (the lane pump's stop, a waiting restart's cancellation, a revoked lease's expiry), any of which may block.
+        if (first)
+        {
+            try { Volatile.Write(ref closing, closeToNewWork(Grace)); }
+            catch (Exception e) when (e is not OutOfMemoryException) { Volatile.Write(ref closing, Task.FromException<bool>(e)); }
         }
         Say(first ? $"handing over: asked to leave; out within {LeaveWithin.TotalSeconds:0.#} s whatever is in progress" : "handing over: asked again; already leaving");
         return new(true, (int)Math.Max(0, left.TotalMilliseconds));
@@ -72,19 +74,26 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     public async Task LeaveAsync()
     {
         if (Interlocked.Exchange(ref leaving, 1) != 0) { return; }
+        string? said = null;
         try
         {
-            // Shut to new work from here; the wait is only for what is already typing, and is bounded twice over. False is
-            // what refuses a host.stop. Here it is only said: the stop below follows either way.
-            if (!await (Volatile.Read(ref closing) ?? Task.FromResult(true)).WaitAsync(Grace + Grace, time).ConfigureAwait(false))
-            { Say($"handing over: a delivery or typing was still in progress after {Grace.TotalSeconds:0.#} s; leaving all the same"); }
+            // Shut to new work from here; the wait is only for what is already typing. False is what refuses a host.stop; here it
+            // is only said. Copilot on #10795: bounded to HeadStart + Grace after the ask, so even with the answer stalled and the
+            // close hung the stop is asked for a whole Grace before the exit.
+            long asked;
+            lock (sync) { asked = accepted ?? time.GetTimestamp(); }
+            var within = HeadStart + Grace - time.GetElapsedTime(asked);
+            if (!await (Volatile.Read(ref closing) ?? Task.FromResult(true)).WaitAsync(within > TimeSpan.Zero ? within : TimeSpan.Zero, time).ConfigureAwait(false))
+            { said = $"handing over: a delivery or typing was still in progress after {Grace.TotalSeconds:0.#} s; leaving all the same"; }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            Say($"handing over: waiting for typing already under way ended in {e.GetType().Name}; leaving all the same");
+            said = $"handing over: waiting for typing already under way ended in {e.GetType().Name}; leaving all the same";
         }
+        // The stop first, then the log (Copilot on #10795): a log that blocks must not keep the stop back.
         try { stop(); }
-        catch (Exception e) when (e is not OutOfMemoryException) { Say($"handing over: the stop failed ({e.GetType().Name}); the host exits at its deadline"); }
+        catch (Exception e) when (e is not OutOfMemoryException) { said = (said is null ? "" : said + "; ") + $"handing over: the stop failed ({e.GetType().Name}); the host exits at its deadline"; }
+        if (said is not null) { Say(said); }
     }
 
     // A log that cannot be written must not turn the answer into an error, or keep the host.
