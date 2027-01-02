@@ -126,8 +126,7 @@ public sealed class SupervisorHandOverTests
         Assert.Equal(1, Volatile.Read(ref exits));
     }
 
-    // Q43: a second ask no longer reads the switch file, so a file changed or unreadable after the first answers "already
-    // leaving" with what is left, never "unknown op" from a host that is leaving.
+    // Q43: a second ask does not read the switch file again: changed or unreadable since, it still answers what is left.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -158,8 +157,7 @@ public sealed class SupervisorHandOverTests
         Assert.NotNull(await paused.WaitAsync(Patience));
     }
 
-    // Copilot on #10795: the stop is asked for before anything is logged, and before the exit: a close that blocks in its
-    // own callbacks (still waited for, Copilot on #10795), one that never ends with the answer stalled too, or a log that blocks.
+    // Copilot on #10795: the stop comes before the log and the exit, whether the close blocks (still waited for) or hangs, or the log blocks.
     [Theory]
     [InlineData("close-blocks")]
     [InlineData("close-hangs-answer-stalled")]
@@ -167,18 +165,20 @@ public sealed class SupervisorHandOverTests
     public async Task The_stop_is_asked_for_before_the_exit_whatever_blocks(string fault)
     {
         using var release = new ManualResetEventSlim();
-        var asked = time.GetTimestamp();
-        var handOver = new SupervisorHandOver(() => true,
-            _ => fault == "close-blocks" ? Task.FromResult(release.Wait(Patience)) : fault == "log-blocks" ? Task.FromResult(false) : new TaskCompletionSource<bool>().Task,
-            () => { Interlocked.Increment(ref stops); stopped.TrySetResult(); }, () => Interlocked.Increment(ref exits), time,
-            m => { if (fault == "log-blocks" && m.Contains("still in progress")) { release.Wait(Patience); } });
-        var asking = Task.Run(handOver.Accept);
-        if (fault == "log-blocks") { await asking.WaitAsync(Patience); _ = Task.Run(handOver.LeaveAsync); }
-        for (var spin = 0; !stopped.Task.IsCompleted && spin < 100; spin++) { time.Advance(TimeSpan.FromMilliseconds(100)); await Task.Delay(20); }
+        var (asked, closed, at) = (time.GetTimestamp(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), TimeSpan.Zero);
+        var handOver = new SupervisorHandOver(() => true, _ => { closed.SetResult(); return fault == "close-blocks" ? Task.FromResult(release.Wait(Timeout.Infinite))
+                : fault == "log-blocks" ? Task.FromResult(false) : new TaskCompletionSource<bool>().Task; },
+            () => { at = time.GetElapsedTime(asked); Interlocked.Increment(ref stops); stopped.TrySetResult(); }, () => Interlocked.Increment(ref exits), time,
+            m => { if (fault == "log-blocks" && m.Contains("still in progress")) { release.Wait(Timeout.Infinite); } });
+        _ = Task.Run(handOver.Accept);
+        await closed.Task.WaitAsync(Patience); // Q43: event-driven, so a stalled pool cannot carry the clock past the exit
+        if (fault == "log-blocks") { _ = Task.Run(handOver.LeaveAsync); await stopped.Task.WaitAsync(Patience); } // its log blocks off this thread
+        time.Advance(SupervisorHandOver.HeadStart); time.Advance(SupervisorHandOver.Grace);
+        await stopped.Task.WaitAsync(Patience);
         release.Set();
 
         Assert.Equal((1, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
-        Assert.True(fault == "log-blocks" || time.GetElapsedTime(asked) >= SupervisorHandOver.HeadStart + SupervisorHandOver.Grace);
+        Assert.True(fault == "log-blocks" || at >= SupervisorHandOver.HeadStart + SupervisorHandOver.Grace);
     }
     // A stop that hangs, throws, or a close that never answers: the host said it was leaving, and it leaves.
     [Theory]
