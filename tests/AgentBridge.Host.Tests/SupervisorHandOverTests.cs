@@ -155,7 +155,6 @@ public sealed class SupervisorHandOverTests
             _ => Task.FromResult(true), () => { }, () => { }, time, logged.Add);
         var paused = Task.Run(handOver.Accept);
         Assert.True(reading.Wait(Patience));
-
         Assert.NotNull(handOver.Accept());
         release.Set();
 
@@ -163,7 +162,7 @@ public sealed class SupervisorHandOverTests
     }
 
     // Copilot on #10795: the stop is asked for before anything is logged, and before the exit: a close that blocks in its
-    // own callbacks, one that never ends with the answer stalled too, or a log that blocks does not keep the stop back.
+    // own callbacks (still waited for, Copilot on #10795), one that never ends with the answer stalled too, or a log that blocks.
     [Theory]
     [InlineData("close-blocks")]
     [InlineData("close-hangs-answer-stalled")]
@@ -171,6 +170,7 @@ public sealed class SupervisorHandOverTests
     public async Task The_stop_is_asked_for_before_the_exit_whatever_blocks(string fault)
     {
         using var release = new ManualResetEventSlim();
+        var asked = time.GetTimestamp();
         var handOver = new SupervisorHandOver(() => true,
             _ => fault == "close-blocks" ? Task.FromResult(release.Wait(Patience)) : fault == "log-blocks" ? Task.FromResult(false) : new TaskCompletionSource<bool>().Task,
             () => { Interlocked.Increment(ref stops); stopped.TrySetResult(); }, () => Interlocked.Increment(ref exits), time,
@@ -181,6 +181,7 @@ public sealed class SupervisorHandOverTests
         release.Set();
 
         Assert.Equal((1, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
+        Assert.True(fault == "log-blocks" || time.GetElapsedTime(asked) >= SupervisorHandOver.HeadStart + SupervisorHandOver.Grace);
     }
     // A stop that hangs, throws, or a close that never answers: the host said it was leaving, and it leaves.
     [Theory]

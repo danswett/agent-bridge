@@ -44,7 +44,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         catch (Exception e) when (e is not OutOfMemoryException) { owned = false; }
         // Copilot on #10795: looked at again, for an ask accepted while this one read the switch file.
         if (!owned) { lock (sync) { if (accepted is null) { return null; } } }
-        bool first; TimeSpan left;
+        bool first; TimeSpan left; TaskCompletionSource<Task<bool>>? close = null;
         lock (sync)
         {
             first = accepted is null;
@@ -53,15 +53,15 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
             // and does not start it again: asking twice must not buy more time.
             deadline ??= time.CreateTimer(_ => exit(), null, LeaveWithin, Timeout.InfiniteTimeSpan);
             left = LeaveWithin - time.GetElapsedTime(accepted.Value);
-            // The answer's callback normally leaves; if the write stalls, this leaves without it (LeaveAsync runs once). Armed
-            // before the close (Copilot on #10795): a close blocked in its own callbacks must not keep the stop back.
-            if (first) { headStart = time.CreateTimer(_ => _ = LeaveAsync(), null, HeadStart, Timeout.InfiniteTimeSpan); }
+            // Leaves if the answer's write stalls (LeaveAsync runs once); a close still blocked is waited for (Copilot on #10795).
+            if (first) { closing = (close = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task.Unwrap();
+                headStart = time.CreateTimer(_ => _ = LeaveAsync(), null, HeadStart, Timeout.InfiniteTimeSpan); }
         }
         // Copilot on #8507: shut with the ask, before the answer may stall on the pipe; LeaveAsync waits for the rest. Only the
         // first ask closes, and outside this lock: the close takes PlannedStops' and the gate's locks and runs their callbacks
         // (the lane pump's stop, a waiting restart's cancellation, a revoked lease's expiry), any of which may block.
-        try { if (first) { Volatile.Write(ref closing, closeToNewWork(Grace)); } }
-        catch (Exception e) when (e is not OutOfMemoryException) { Volatile.Write(ref closing, Task.FromException<bool>(e)); }
+        try { close?.SetResult(closeToNewWork(Grace)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { close?.TrySetResult(Task.FromException<bool>(e)); }
         Say(first ? $"handing over: asked to leave; out within {LeaveWithin.TotalSeconds:0.#} s whatever is in progress" : "handing over: asked again; already leaving");
         return new(true, (int)Math.Max(0, left.TotalMilliseconds));
     }
