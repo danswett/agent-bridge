@@ -80,6 +80,8 @@ public sealed class HostSwitch
     public Action? Changed { get; set; }
     // The keepers connected and the live sessions now: what there is to come back, read as this host stops accepting work.
     public Func<(int Keepers, int Sessions)>? Counts { get; set; }
+    // How long Exited waits for the last write before the process ends; a write later than this is dropped.
+    public TimeSpan ExitWait { get; init; } = TimeSpan.FromMilliseconds(250);
     // Everything asked for so far has been tried. Taken under the gate as well, so a completion that published Done has
     // queued its write and its line before this is read (#9222 item 1).
     public Task Flushed { get { lock (gate) { lock (chains) { return Task.WhenAll(files, notices); } } } }
@@ -220,7 +222,7 @@ public sealed class HostSwitch
             Say(SwitchRecord.Exited, departure.Marks[SwitchRecord.Exited]);
             Save();
         });
-        try { Flushed.Wait(TimeSpan.FromMilliseconds(250)); }
+        try { Flushed.Wait(ExitWait); }
         catch (AggregateException) { }
         // The profile is the next host's once this one lets it go: a write still queued is not made over its record.
         Volatile.Write(ref ended, 1);
