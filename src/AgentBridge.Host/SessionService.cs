@@ -200,6 +200,20 @@ public sealed class SessionService
                 || l.SuccessorOf(caller.Session, new(pid, started)) is { } next && incarnation.Is(next.Id, next.StartedAt?.UtcTicks))
             && Seatable(l, caller.Session, incarnation);
     }
+    // S59 chiefWake: the seated session is live here as the incarnation it was seated (or the one this host's launch record follows it
+    // to), and could hold the seat by HoldsSeat's rule; the host's own check, with no credential.
+    internal bool SeatLive(string session, int pid, DateTimeOffset started)
+    {
+        try
+        {
+            if (launcher is not { } l || source.Get(session) is not { Status: not SessionStatus.Ending }
+                || source.ProcessOf(session) is not { Id: > 0, StartedAt: not null } live) { return false; }
+            return (live.Is(pid, started.UtcTicks) || Followed(l, session, live).Any(p => p.Is(pid, started.UtcTicks))
+                    || l.SuccessorOf(session, new(pid, started)) is { } next && live.Is(next.Id, next.StartedAt?.UtcTicks))
+                && Seatable(l, session, live);
+        }
+        catch (InvalidOperationException) { return false; }
+    }
     static IReadOnlyList<SessionProcess> Followed(ISessionLauncher l, string session, SessionProcess process)
     {
         try { return l.Follow(session, process); }
