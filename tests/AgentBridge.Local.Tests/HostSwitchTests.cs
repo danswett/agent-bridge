@@ -178,4 +178,162 @@ public sealed class HostSwitchTests : IDisposable
         Assert.Single(logged, l => l.StartsWith("switch: not measured: the record could not be written", StringComparison.Ordinal));
         Assert.NotNull(lost.View);
     }
+
+    // A host that served, was asked to leave for an update with two keepers and five sessions, and left.
+    async Task LeftAsync(string cause = "update")
+    {
+        var old = Host("old", "0.1.1");
+        old.Mark(SwitchRecord.Pipe);
+        old.Mark(SwitchRecord.Stores, 5);
+        After(30);
+        old.Counts = () => (2, 5);
+        old.Asked(cause, "app");
+        After(0.2);
+        old.Held();
+        old.Counts = () => (0, 5);   // suspended behind the fence: what there was is what was read as it was taken
+        After(0.3);
+        old.Closed();
+        After(0.5);
+        old.Exited();
+        await old.Flushed;
+        logged.Clear();
+    }
+
+    [Fact]
+    public async Task A_host_that_leaves_writes_the_departure_the_next_one_completes()
+    {
+        await LeftAsync();
+        After(1.9);
+        var back = Host("new");
+        back.Mark(SwitchRecord.Pipe);
+        back.Mark(SwitchRecord.Stores, 5);
+        await back.Flushed;
+
+        var entry = back.View!.Entry;
+        Assert.Equal(("update", "app", "0.1.1", 2, 5), (entry.Cause, entry.By, entry.From, entry.KeepersBefore, entry.SessionsBefore));
+        Assert.Equal(TimeSpan.FromSeconds(1.9), SwitchRecord.Summarize(entry).Away);
+        Assert.StartsWith("switch: host away 1.9 s (hand-over 1.0 of 3: ask->stop 0.2, stop->exit 0.8;", SwitchRecord.Summarize(entry).Line);
+
+        // That host killed with no departure: the switch it came back from is over, and the next start measures nothing.
+        var again = Host("after-a-kill");
+        again.Mark(SwitchRecord.Pipe);
+        again.Mark(SwitchRecord.Stores, 5);
+        await again.Flushed;
+        Assert.Equal(("unknown", null), (again.View!.Entry.Cause, SwitchRecord.Summarize(again.View.Entry).Away));
+    }
+
+    [Fact]
+    public async Task A_host_that_never_served_leaves_the_departure_it_found_and_the_next_one_measures_from_the_first_stop()
+    {
+        await LeftAsync("restart");
+        After(2);
+        var never = Host("stopped-while-starting");
+        never.Mark(SwitchRecord.Pipe);
+        never.Mark(SwitchRecord.Relay);
+        After(1);
+        never.Exited();
+        await never.Flushed;
+        After(3);
+        var back = Host("new");
+        back.Mark(SwitchRecord.Pipe);
+        back.Mark(SwitchRecord.Stores, 5);
+        await back.Flushed;
+
+        Assert.Equal(TimeSpan.FromSeconds(6), SwitchRecord.Summarize(back.View!.Entry).Away);
+        Assert.Equal(("restart", "app", "0.1.1"), (back.View.Entry.Cause, back.View.Entry.By, back.View.Entry.From));
+        Assert.DoesNotContain(logged, l => l.Contains("not measured", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_ask_while_a_stop_holds_its_fence_is_not_its_cause_and_a_fence_given_back_takes_its_ask_with_it()
+    {
+        var old = Host("old", "0.1.1");
+        old.Mark(SwitchRecord.Pipe);
+        old.Mark(SwitchRecord.Stores, 1);
+        old.Asked("update", "home-assistant");   // an update's stop given back (the keepers were in a turn)
+        old.Held();
+        old.Released();
+        After(1);
+        old.Closed();
+        await old.Flushed;
+        Assert.Equal(("unknown", null), (SwitchRecord.Read(Path_)!.Cause, SwitchRecord.Read(Path_)!.By));
+
+        var held = Host("held", "0.1.2");
+        held.Mark(SwitchRecord.Pipe);
+        held.Mark(SwitchRecord.Stores, 1);
+        held.Asked("update", "app");
+        held.Held();
+        After(1);
+        held.Asked("restart", "app-unasked");   // a restart, waiting behind the fence
+        After(1);
+        held.Closed();
+        await held.Flushed;
+        var left = SwitchRecord.Read(Path_)!;
+        Assert.Equal(("update", "app", TimeSpan.Zero), (left.Cause, left.By, SwitchRecord.Between(left, SwitchRecord.Asked, SwitchRecord.Closed)));
+    }
+
+    // #9293 item 1: the age of an ask is on the monotonic clock. The wall clock set forward an hour does not make a
+    // second-old ask stale, and one set back does not keep a 16-minute-old ask fresh.
+    [Theory]
+    [InlineData(1, 1.0, "update")]
+    [InlineData(-1, 16 * 60, "unknown")]
+    public async Task The_age_of_an_ask_is_timed_on_the_monotonic_clock_never_the_wall_clock(int hours, double later, string cause)
+    {
+        var host = Host("old", "0.1.1");
+        host.Mark(SwitchRecord.Pipe);
+        host.Mark(SwitchRecord.Stores, 1);
+        host.Asked("update", "app");
+        clock.Step(TimeSpan.FromHours(hours));
+        After(later);
+        host.Closed();
+        await host.Flushed;
+        Assert.Equal(cause, SwitchRecord.Read(Path_)!.Cause);
+    }
+
+    [Fact]
+    public async Task Leaving_waits_a_quarter_second_at_most_for_a_store_that_never_answers_and_writes_nothing_after()
+    {
+        using var stuck = new Stuck();
+        var host = await Task.Run(() =>
+        {
+            var h = Host("new", store: stuck, log: _ => { });
+            h.Mark(SwitchRecord.Pipe);
+            h.Mark(SwitchRecord.Stores, 2);
+            h.Asked("update", "app");
+            h.Held();
+            h.Closed();
+            return h;
+        }).WaitAsync(Prompt);
+
+        var leaving = System.Diagnostics.Stopwatch.StartNew();
+        await Task.Run(host.Exited).WaitAsync(Prompt);
+        Assert.InRange(leaving.Elapsed, TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(10));
+        // The profile is the next host's: the writes queued behind the stuck read are not made over its record.
+        stuck.Dispose();
+        await host.Flushed.WaitAsync(Prompt);
+        Assert.Equal(1, Volatile.Read(ref stuck.Waiting));
+    }
+
+    [Fact]
+    public async Task A_log_that_never_returns_and_a_count_that_never_comes_hold_up_no_mark_and_no_read_of_the_view()
+    {
+        using var never = new ManualResetEventSlim();
+        var host = await Task.Run(() =>
+        {
+            var h = Host("new", log: _ => never.Wait(Prompt));
+            h.Mark(SwitchRecord.Pipe);
+            h.Mark(SwitchRecord.Stores, 2);
+            return h;
+        }).WaitAsync(TimeSpan.FromSeconds(5));
+        var counting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Counts = () => { counting.SetResult(); never.Wait(Prompt); return (1, 2); };
+        var held = Task.Run(host.Held);
+        try
+        {
+            await counting.Task.WaitAsync(Prompt);
+            Assert.Equal((2, false), await Task.Run(() => (host.View!.Entry.Sessions, host.Done)).WaitAsync(Prompt));
+            Assert.False(held.IsCompleted);
+        }
+        finally { never.Set(); await held.WaitAsync(Prompt); await host.Flushed; }
+    }
 }
