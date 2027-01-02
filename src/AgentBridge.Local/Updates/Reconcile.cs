@@ -11,7 +11,8 @@ namespace AgentBridge.Local.Updates;
 // A version folder under the root and whether it passes verification now.
 public sealed record FolderSeen(VersionRef Version, bool Verifies);
 
-// A running host. Folder is where it runs from, in a VersionRef's form (slots/<name>) when it is under the root.
+// A running host. Folder is where it runs from, in a VersionRef's form (slots/<name>) when it is under the root. Pid and
+// Started name the process; Started is in HostStart's unit (the UTC DateTime ticks of its start).
 public sealed record HostSeen(string Profile, int Pid, long Started, string? Version, string? Folder);
 
 // Profiles are those whose host is meant to be running: one a person stopped is not listed, and stays stopped.
@@ -80,7 +81,10 @@ public static class Reconcile
         }
 
         Step.Nothing? left = null;
-        foreach (var profile in seen.Profiles)
+        // A record holds no more owed proofs than MostOwedProofs: full, a repair that would owe one more cannot be
+        // written, so a profile that already owes one is looked at first, and its proof makes room (#10782).
+        var full = (state.Unproven?.Count ?? 0) >= InstallStateFile.MostOwedProofs;
+        foreach (var profile in full ? seen.Profiles.OrderBy(p => state.Owes(p) ? 0 : 1) : seen.Profiles.AsEnumerable())
         {
             var host = Host(seen, profile);
             if (host is not null && SameFolder(host.Folder, current.Folder))

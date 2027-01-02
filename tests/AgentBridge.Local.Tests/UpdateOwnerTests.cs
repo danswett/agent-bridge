@@ -15,6 +15,9 @@ public sealed class UpdateOwnerTests : IDisposable
     // A later release may say more; who owns updates is still the one member.
     [InlineData("{\"Owner\":\"supervisor\",\"Since\":\"2026-12-18\"}", true)]
     [InlineData("{\"Owner\":\"app\"}", false)]
+    [InlineData("{\"Owner\":\"super\\u0076isor\"}", true)]
+    [InlineData("{\"Owner\":\"\\uD800\"}", false)]
+    [InlineData("{\"Owner\":\"supervisor\\uD800\"}", false)]
     [InlineData("{\"Owner\":\"Supervisor\"}", false)]
     [InlineData("{\"Owner\":\"supervisor \"}", false)]
     [InlineData("{\"owner\":\"supervisor\"}", false)]
