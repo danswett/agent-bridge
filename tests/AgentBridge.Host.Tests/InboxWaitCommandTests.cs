@@ -31,7 +31,9 @@ public sealed class InboxWaitCommandTests
         Assert.Equal(Line + Environment.NewLine, output.ToString());
         Assert.Empty(error.ToString());
         Assert.Equal(3, asked.Count);
-        Assert.All(asked, a => Assert.Equal($$"""{"session":"{{Session}}"}""", a));
+        // #9085 S3d-2: the first ask proves the reader, as a read would, so held mail is filed and can wake it; later asks only look.
+        Assert.Equal($$"""{"session":"{{Session}}","prove":"reader"}""", asked[0]);
+        Assert.All(asked.Skip(1), a => Assert.Equal($$"""{"session":"{{Session}}"}""", a));
     }
 
     [Fact]

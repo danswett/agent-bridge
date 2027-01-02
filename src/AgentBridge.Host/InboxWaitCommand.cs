@@ -50,13 +50,16 @@ public static class InboxWaitCommand
         var until = time.GetUtcNow() + options.Timeout;
         try { await open(options.Timeout); }
         catch (Exception e) when (InboxReadCommand.Failure(e)) { return time.GetUtcNow() >= until ? Expired(error) : Unreachable(error); }
+        // #9085 S3d-2: the first ask proves the reader, as a read would, so mail held for an unproven elevated session is filed and can
+        // wake this wait; later asks only look.
+        var first = true;
         while (true)
         {
             // Each request is bounded by what is left of the timeout, and a reply that comes after it is not acted on.
             var left = until - time.GetUtcNow();
             if (left <= TimeSpan.Zero) { return Expired(error); }
             JsonElement reply;
-            try { reply = await unread(new { session = options.Session }, left); }
+            try { reply = await unread(first ? (object)new { session = options.Session, prove = "reader" } : new { session = options.Session }, left); first = false; }
             catch (Exception e) when (InboxReadCommand.Failure(e)) { return time.GetUtcNow() >= until ? Expired(error) : Unreachable(error); }
             if (time.GetUtcNow() > until) { return Expired(error); }
             if (reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("refused", out var refused))
