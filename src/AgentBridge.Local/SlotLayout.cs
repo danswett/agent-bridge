@@ -226,7 +226,8 @@ public static class SlotLayout
     }
 
     // The pointer's target for slots/<name>, which a launch's Recall requires a kept verification's Target to equal
-    // (#10783); null when there is no pointer a launcher would load, or it does not name that folder.
+    // (#10783); null when there is no pointer a launcher would load, or it does not name that folder. A pointer that is
+    // there and cannot be read now (held open, denied) throws: that is not knowing, and is no reason to drop anything.
     internal static JsonElement? PointerTarget(string root, string name)
     {
         try
@@ -238,7 +239,7 @@ public static class SlotLayout
                 .FirstOrDefault(t => t.ValueKind == JsonValueKind.Object && string.Equals(SlotName(t), name, StringComparison.OrdinalIgnoreCase)) is { ValueKind: JsonValueKind.Object } target
                 ? target.Clone() : null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
     }
 
     // What SlotPointer.LoadState (with CheckReference) accepts, and no more: exactly Current, Previous and Generation

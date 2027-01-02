@@ -111,7 +111,8 @@ public static partial class InstallStateFile
             SlotVerification.CheckFiles(folder, kept.Files, kept.Required, held.Add);
             return true;
         }
-        catch (Exception e) when (e is JsonException or InvalidDataException) { return false; }
+        // A malformed target (a lone surrogate GetString cannot decode) is a mismatch, as SlotLayout.NamedEntries reads it.
+        catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException) { return false; }
         catch (Exception e) when (Unreadable(e)) { return null; }
         finally { held.ForEach(h => h.Dispose()); }
     }

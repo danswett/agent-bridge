@@ -99,13 +99,14 @@ public sealed class UpdateSupervisorTests : IDisposable
         var folder = Path.Combine(root, version.Folder);
         Directory.CreateDirectory(Path.Combine(folder, "lib"));
         Directory.CreateDirectory(Path.Combine(root, "packages"));
-        if (!damage.Contains("gone")) { File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), damage.Contains("length") ? "package2" : "package"); }
+        var kept = damage.Contains("cached") ? "q" : "p";
+        if (!damage.Contains("gone")) { File.WriteAllText(Path.Combine(root, "packages", kept + ".nupkg"), damage.Contains("length") ? "package2" : "package"); }
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
-        string Target(string? manifest) => $$"""{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(manifest is null ? "" : $",\"ManifestIdentity\":\"{manifest}\"")}}},"Package":"packages/p.nupkg"}""";
-        if (damage.Contains("pointer")) { File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{Target(damage.Contains("drifted") ? "renamed" : "m")}},"Generation":1}"""); }
+        string Target(string? manifest, string package) => $$"""{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(manifest is null ? "" : $",\"ManifestIdentity\":\"{manifest}\"")}}},"Package":"packages/{{package}}.nupkg"}""";
+        if (damage.Contains("pointer")) { File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{Target(damage.Contains("drifted") ? "renamed" : "m", "p")}},"Generation":1}"""); }
         File.WriteAllText(folder + ".verified.json", $$"""
-            {"Target":{{Target(damage.Contains("manifest") ? null : "m")}},"PackageLength":7,
+            {"Target":{{Target(damage.Contains("manifest") ? null : damage.Contains("surrogate") ? "\\uD800" : "m", kept)}},"PackageLength":7,
             "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],
             "Required":[{{(damage.Contains("required") ? "\"lib/gone.dll\"" : "")}}]}
             """);
@@ -139,6 +140,8 @@ public sealed class UpdateSupervisorTests : IDisposable
     [InlineData("the package is gone", false)]
     [InlineData("the target names no manifest", false)]
     [InlineData("the target drifted from the pointer's", false)]
+    [InlineData("the target holds a lone surrogate", false)]
+    [InlineData("the kept target names a cached package the pointer does not", false)]
     public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(string damage, bool held)
     {
         Payload(Works, damage);
@@ -155,12 +158,15 @@ public sealed class UpdateSupervisorTests : IDisposable
     [Theory]
     [InlineData("")]
     [InlineData("the package is gone, and the pointer names the kept target")]
+    [InlineData("the package is gone, and the pointer names the kept target but is held open")]
     public void A_current_whose_host_fails_but_whose_payload_still_matches_keeps_its_verification(string damage)
     {
         Payload(Works, damage);
         var machine = OnlyWorks(held: false);
 
-        Assert.IsType<Step.Switch>(Look(machine));
+        // Unreadable for now (only Windows refuses the read) is not absent: nothing is dropped, and the next look reads it.
+        using (damage.Contains("held open") ? new FileStream(Path.Combine(root, "active-slot.json"), FileMode.Open, FileAccess.Read, FileShare.None) : null)
+        { Assert.IsType<Step.Switch>(Look(machine)); }
         Assert.IsType<Step.Switch>(Look(machine));
         Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
     }
