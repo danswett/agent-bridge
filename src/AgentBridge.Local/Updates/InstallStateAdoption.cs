@@ -82,12 +82,10 @@ public static partial class InstallStateFile
             .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)))];
     }
 
-    // #10783: a kept verification says the folder verified once, not that it still does. This checks the folder again
-    // with a launch's own checks (SlotVerification, shared with SlotPointer.Recall and PinVerified), so it refuses exactly
-    // what a launch refuses (Q43 on #10800: a narrower copy let a Current the launcher refuses start again on every
-    // look). The record names no digest or manifest, so the kept target is bound by the folder it names. False when the
-    // folder, its package or its verification would be refused; null when they could not be read to tell (a file held
-    // open, say), which is no reason to drop anything.
+    // #10783: a kept verification says the folder verified once, not that it still does. This checks it again with a
+    // launch's own checks (SlotVerification), so it refuses exactly what a launch refuses (Q43 on #10800). The record
+    // names no digest or manifest, so the kept target is bound by its folder. False when the folder, its package or its
+    // verification would be refused; null when they could not be read to tell, which is no reason to drop anything.
     internal static bool? Reverify(string root, VersionRef version)
     {
         var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
@@ -117,11 +115,9 @@ public static partial class InstallStateFile
 
     // SlotPointer's Verified, read as Recall reads it, with the target left as it is written.
     sealed record KeptVerification(JsonElement Target, long PackageLength, SlotVerification.VerifiedFile[] Files, string[] Required);
-    static readonly JsonSerializerOptions KeptJson = new()
-    {
-        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
-        RespectRequiredConstructorParameters = true,
-    };
+    static readonly JsonSerializerOptions KeptJson = new() { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true };
+
     // The verification Reverify found no longer matching is dropped, so the next look sees the folder as not verified
     // and prepares it again. False when it could not be.
     internal static bool ForgetVerification(string root, VersionRef version)

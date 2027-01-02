@@ -93,62 +93,54 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(Broken, Assert.Single(machine.AliveNow).Version);
     }
 
-    // A folder with one file, its package, and the kept verification SlotPointer.Remember writes for them; `damaged`
-    // then changes the file.
-    void Payload(VersionRef version, bool damaged, string required = "")
+    // A folder with one file, its package, and the kept verification SlotPointer.Remember writes for them, then `damage`.
+    void Payload(VersionRef version, string damage = "")
     {
         var folder = Path.Combine(root, version.Folder);
         Directory.CreateDirectory(Path.Combine(folder, "lib"));
         Directory.CreateDirectory(Path.Combine(root, "packages"));
-        File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), "package");
+        File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), damage.Contains("package") ? "package2" : "package");
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
         File.WriteAllText(folder + ".verified.json", $$"""
             {"Target":{"Slot":{"RelativePath":"{{version.Folder}}"},"Package":"packages/p.nupkg"},"PackageLength":7,
-            "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],"Required":[{{required}}]}
+            "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],
+            "Required":[{{(damage.Contains("required") ? "\"lib/gone.dll\"" : "")}}]}
             """);
-        if (damaged) { File.WriteAllText(Path.Combine(folder, "lib", "host.dll"), "the hosT"); }
+        if (damage.Contains("file")) { File.WriteAllText(Path.Combine(folder, "lib", "host.dll"), "the hosT"); }
+        if (damage.Contains("directory")) { Directory.CreateDirectory(Path.Combine(folder, "stray")); }
     }
 
-    // Q43 on #10800: the re-check refuses exactly what a launch's PinVerified refuses, not only a file that differs.
-    [Theory]
-    [InlineData("a required path is missing")]
-    [InlineData("the package is not the length verified")]
-    [InlineData("a directory holds no expected file")]
-    public void A_current_a_launch_would_refuse_is_prepared_once_its_host_fails(string damage)
+    // Works is current with no previous. Its host exits at once, or, held, cannot be started.
+    FakeHostProcesses OnlyWorks(bool held)
     {
-        Payload(Works, damaged: false, required: damage.Contains("required") ? "\"lib/gone.dll\"" : "");
-        if (damage.Contains("package")) { File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), "package2"); }
-        if (damage.Contains("directory")) { Directory.CreateDirectory(Path.Combine(root, Works.Folder, "stray")); }
-        var machine = new FakeHostProcesses(new(Works));
-        InstallStateFile.Write(root, null, new(Works));
-        machine.ExitsAtStart.Add(Works.Version);
-        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
-            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
-
-        Assert.IsType<Step.Switch>(Look());
-        Assert.Equal(new Step.Prepare(Works), Look());
-    }
-
-    // #10783: the look trusts a kept verification, so a Current damaged after it was verified, with nothing to go back to,
-    // was switched to and started again on every look and never prepared. Once its host fails to prove (counted), or is
-    // refused at its start, its payload is checked again; a payload that no longer matches loses its verification.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(bool held)
-    {
-        Payload(Works, damaged: true);
         var machine = new FakeHostProcesses(new(Works));
         InstallStateFile.Write(root, null, new(Works, null, null, 0, held ? [new(Works.Version, InstallState.FailedProofLimit, machine.Time.GetUtcNow())] : []));
         (held ? machine.CannotStart : machine.ExitsAtStart).Add(Works.Version);
-        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
-            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+        return machine;
+    }
 
-        Assert.IsType(held ? typeof(Step.StartHost) : typeof(Step.Switch), Look());
-        Assert.Equal(new Step.Prepare(Works), Look());
+    Step Look(FakeHostProcesses machine) => machine.Pump(new UpdateSupervisor(root, machine,
+        _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+        machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+
+    // #10783: the look trusts a kept verification, so a Current damaged after it was verified, with nothing to go back to,
+    // was switched to and started again on every look and never prepared. Once its host fails to prove (counted), or is
+    // refused at its start, its payload is checked again, as a launch's PinVerified checks it (Q43 on #10800), and a
+    // payload that no longer passes loses its verification.
+    [Theory]
+    [InlineData("a file differs", false)]
+    [InlineData("a file differs", true)]
+    [InlineData("a required path is missing", false)]
+    [InlineData("the package is not the length verified", false)]
+    [InlineData("a directory holds no expected file", false)]
+    public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(string damage, bool held)
+    {
+        Payload(Works, damage);
+        var machine = OnlyWorks(held);
+
+        Assert.IsType(held ? typeof(Step.StartHost) : typeof(Step.Switch), Look(machine));
+        Assert.Equal(new Step.Prepare(Works), Look(machine));
         Assert.False(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
     }
 
@@ -157,16 +149,11 @@ public sealed class UpdateSupervisorTests : IDisposable
     [Fact]
     public void A_current_whose_host_fails_but_whose_payload_still_matches_keeps_its_verification()
     {
-        Payload(Works, damaged: false);
-        var machine = new FakeHostProcesses(new(Works));
-        InstallStateFile.Write(root, null, new(Works));
-        machine.ExitsAtStart.Add(Works.Version);
-        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
-            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+        Payload(Works);
+        var machine = OnlyWorks(held: false);
 
-        Assert.IsType<Step.Switch>(Look());
-        Assert.IsType<Step.Switch>(Look());
+        Assert.IsType<Step.Switch>(Look(machine));
+        Assert.IsType<Step.Switch>(Look(machine));
         Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
     }
 
@@ -175,20 +162,14 @@ public sealed class UpdateSupervisorTests : IDisposable
     [Fact]
     public void A_held_current_whose_payload_matched_is_not_checked_again_on_the_next_look_for_the_same_failure()
     {
-        Payload(Works, damaged: false);
-        var machine = new FakeHostProcesses(new(Works));
-        InstallStateFile.Write(root, null, new(Works, null, null, 0, [new(Works.Version, InstallState.FailedProofLimit, machine.Time.GetUtcNow())]));
-        machine.CannotStart.Add(Works.Version);
-        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
-            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
+        Payload(Works);
+        var machine = OnlyWorks(held: true);
 
-        Assert.IsType<Step.StartHost>(Look());
+        Assert.IsType<Step.StartHost>(Look(machine));
         File.WriteAllText(Path.Combine(root, Works.Folder, "lib", "host.dll"), "the hosT");
-        Assert.IsType<Step.StartHost>(Look());
+        Assert.IsType<Step.StartHost>(Look(machine));
         Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
     }
-
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()

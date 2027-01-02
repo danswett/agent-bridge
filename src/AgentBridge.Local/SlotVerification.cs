@@ -6,16 +6,14 @@ using System.Text.RegularExpressions;
 namespace AgentBridge.Local;
 
 // A launch's check of a slot against its kept verification (SlotPointer.Recall and PinVerified), here once so the update
-// supervisor's re-check of a failing Current (#10783, InstallStateFile.Reverify) refuses exactly what a launch refuses:
-// a narrower copy let a Current the launcher refuses be started again on every look.
+// supervisor's re-check of a failing Current (#10783, InstallStateFile.Reverify) refuses exactly what a launch refuses.
 public static class SlotVerification
 {
     public sealed record VerifiedFile(string Name, long Length, string Sha256);
 
     public enum PackageSeen { Matches, Lost, Differs }
 
-    // Recall's rules for what a kept verification lists: files, each with a safe relative name (unique, ignoring case),
-    // a length >= 0 and an uppercase SHA-256, and safe required paths, for a package of some length.
+    // Recall's rules: files with safe, unique names, lengths >= 0 and uppercase SHA-256s; safe required paths.
     public static bool Usable(long packageLength, IReadOnlyList<VerifiedFile>? files, IReadOnlyList<string>? required)
     {
         if (packageLength <= 0 || files is not { Count: > 0 } || required is null || required.Any(n => n is null || !SlotLayout.SafeRelative(n))) { return false; }
@@ -24,8 +22,7 @@ public static class SlotVerification
             && Regex.IsMatch(f.Sha256, @"\A[0-9A-F]{64}\z") && names.Add(f.Name));
     }
 
-    // The slot's package, opened and handed to `held`, which owns it: at the verified length, or gone (Velopack's
-    // download deleted it, Dec 18, 2026), when the kept verification must be in the slot's own write custody.
+    // The package, handed to `held`: at the verified length, or gone, when its kept verification must be in custody.
     public static PackageSeen Package(string package, long length, string verifiedFile, Action<IDisposable> held)
     {
         try
@@ -76,8 +73,7 @@ public static class SlotVerification
         { if (!File.Exists(Path.Combine(directory, name))) { throw new InvalidDataException($"Slot canonical path is missing: {name}"); } }
     }
 
-    // SlotPreparation.NoLinks: no reparse point on the path or above it, and with custody, nothing on it that anyone but
-    // this user, SYSTEM, Administrators or Windows servicing could replace.
+    // SlotPreparation.NoLinks: no reparse point on the path or above it; with custody, none anyone else could replace.
     public static void NoLinks(string path, bool custody = false)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
