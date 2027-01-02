@@ -104,7 +104,7 @@ public sealed class UpdateSupervisorTests : IDisposable
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
         string Target(string? manifest, string package) => $$"""{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(manifest is null ? "" : $",\"ManifestIdentity\":\"{manifest}\"")}}},"Package":"packages/{{package}}.nupkg"}""";
-        if (damage.Contains("pointer")) { File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{Target(damage.Contains("drifted") ? "renamed" : "m", "p")}},"Generation":1}"""); }
+        if (damage.Contains("pointer") || damage.Contains("mid-check")) { File.WriteAllText(Path.Combine(root, damage.Contains("mid-check") ? "pointer.later" : "active-slot.json"), $$"""{"Current":{{Target(damage.Contains("drifted") ? "renamed" : "m", "p")}},"Generation":1}"""); }
         File.WriteAllText(folder + ".verified.json", $$"""
             {"Target":{{Target(damage.Contains("manifest") ? null : damage.Contains("surrogate") ? "\\uD800" : "m", kept)}},"PackageLength":7,
             "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],
@@ -142,10 +142,14 @@ public sealed class UpdateSupervisorTests : IDisposable
     [InlineData("the target drifted from the pointer's", false)]
     [InlineData("the target holds a lone surrogate", false)]
     [InlineData("the kept target names a cached package the pointer does not", false)]
+    [InlineData("the package is gone and a drifted launch target appears mid-check", false)]
     public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(string damage, bool held)
     {
         Payload(Works, damage);
         var machine = OnlyWorks(held);
+        // The pointer appears on its second read: a check that read it twice accepted what neither read matched.
+        var reads = 0;
+        InstallStateFile.BeforeOpen.Value = path => { if (path.EndsWith("active-slot.json") && ++reads == 2 && damage.Contains("mid-check")) { File.Move(Path.Combine(root, "pointer.later"), path); } };
 
         Assert.IsType(held ? typeof(Step.StartHost) : typeof(Step.Switch), Look(machine));
         Assert.Equal(new Step.Prepare(Works), Look(machine));

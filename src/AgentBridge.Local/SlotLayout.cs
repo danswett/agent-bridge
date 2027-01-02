@@ -234,6 +234,7 @@ public static class SlotLayout
         {
             var pointer = Path.Combine(root, "active-slot.json");
             NoLinksBelow(root, pointer);
+            Updates.InstallStateFile.BeforeOpen.Value?.Invoke(pointer);
             using var document = Read(pointer);
             return PointerShape(document.RootElement) && ((string[])["Current", "Previous"]).Select(k => document.RootElement.TryGetProperty(k, out var t) ? t : default)
                 .FirstOrDefault(t => t.ValueKind == JsonValueKind.Object && string.Equals(SlotName(t), name, StringComparison.OrdinalIgnoreCase)) is { ValueKind: JsonValueKind.Object } target

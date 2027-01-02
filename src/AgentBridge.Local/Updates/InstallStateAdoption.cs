@@ -99,15 +99,17 @@ public static partial class InstallStateFile
                 || JsonSerializer.Deserialize<KeptVerification>(new MemoryStream(bytes), KeptJson) is not { } kept
                 || !SlotVerification.Usable(kept.PackageLength, kept.Files, kept.Required)
                 || kept.Target is not { ValueKind: JsonValueKind.Object } target || SlotLayout.SlotName(target) is not { } name
-                || !Reconcile.SameFolder("slots/" + name, version.Folder) || !SlotLayout.Bound(target, name)
-                || SlotLayout.PointerTarget(root, name) is { } pointed && !JsonElement.DeepEquals(pointed, target)) { return false; }
+                || !Reconcile.SameFolder("slots/" + name, version.Folder) || !SlotLayout.Bound(target, name)) { return false; }
+            // One read of the pointer serves both checks: a second could name what the first did not (Q42 on #10800).
+            var pointed = SlotLayout.PointerTarget(root, name);
+            if (pointed is { } launch && !JsonElement.DeepEquals(launch, target)) { return false; }
             SlotVerification.NoLinks(folder);
             if (!Directory.Exists(folder)) { return false; }
             var packagePath = Path.Combine(root, Text(target, "Package")!.Replace('/', Path.DirectorySeparatorChar));
             SlotVerification.NoLinks(packagePath);
             // A lost package is accepted as a launch accepts it only when the pointer's target vouches for the receipt.
             var package = SlotVerification.Package(packagePath, kept.PackageLength, verifiedFile, held.Add);
-            if (package == SlotVerification.PackageSeen.Differs || package == SlotVerification.PackageSeen.Lost && SlotLayout.PointerTarget(root, name) is null) { return false; }
+            if (package == SlotVerification.PackageSeen.Differs || package == SlotVerification.PackageSeen.Lost && pointed is null) { return false; }
             SlotVerification.CheckFiles(folder, kept.Files, kept.Required, held.Add);
             return true;
         }
