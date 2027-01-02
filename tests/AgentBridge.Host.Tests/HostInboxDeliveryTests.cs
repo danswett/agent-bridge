@@ -123,6 +123,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal((AnswerOutcome.Queued, "inbox:provider-admitted"), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
     }
 
+    // Copilot on #10796: a host handing over takes no new turn cancel (busy, nothing appended or woken); one it already took is told its outcome,
+    // through the retry path and through Cancel itself under the same key (StuckTurnCancelService has no retry path of its own).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_host_handing_over_takes_no_new_turn_cancel()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var (key, person) = (Guid.NewGuid(), new Origin(OriginKind.Person, "local", null));
+        var queued = delivery.Cancel("s1", key, "acp-turn-1", Guid.NewGuid(), person);
+        var taken = inbox.OrCreate()!.Outbox(0).Count;
+        woken.Clear();
+        delivery.Leaving = () => true;
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), delivery.Cancel("s1", Guid.NewGuid(), "acp-turn-1", Guid.NewGuid(), person));
+        Assert.Equal(queued, delivery.Cancel("s1", key, "acp-turn-1", Guid.NewGuid(), person));
+        Assert.Equal(queued, delivery.CancelRetry(key, "s1", person));
+        Assert.Equal(taken, inbox.OrCreate()!.Outbox(0).Count);
+        Assert.Empty(woken);
+    }
     // #8174 review: a retry of an admitted turn cancel reports its retained outcome even once the host is read-only (it admits nothing new);
     // a key that is not that caller's cancel of that session is no retry (null); a store that cannot be read is busy, not "no retry".
     [WindowsFact("the inbox store is DPAPI-sealed")]

@@ -470,6 +470,11 @@ public sealed class HostControl
             case AgentBridge.Local.Updates.HostUpdateOps.Proof:
                 // #8403: what this start has proved so far, a read of what is already known. Null (unknown op) with no report.
                 return Proof?.Now(onThePipe: true);
+            case AgentBridge.Local.Updates.HostUpdateOps.HandOver:
+                // #8403: answered at once and never refused (SupervisorHandOver): no fence, latch, turn or earlier ask is consulted.
+                // Null, where the installation is not the supervisor's, is the "unknown op" a host from before this op answers.
+                return HandOver is { } handOver && handOver.Accept() is { } leaving
+                    ? new ChannelReply(leaving, asker => { _ = handOver.LeaveAsync(); return Task.CompletedTask; }, RunsIfUnsent: true) : null;
             default:
                 return null;
         }
@@ -751,6 +756,10 @@ public sealed class HostControl
 
     // #8403: this start's proof (ProofReport), for host.proof; null where the supervisor does not own updates.
     internal ProofReport? Proof { get; set; }
+
+    // #8403: the supervisor's hand-over (SupervisorHandOver), for host.handover; null where the host has none. Set after construction, so the
+    // options every other stop is made from stay as they were.
+    internal SupervisorHandOver? HandOver { get; set; }
 
     sealed class Subscriber
     {

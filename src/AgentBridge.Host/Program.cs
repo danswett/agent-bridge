@@ -730,7 +730,7 @@ async Task<int> ServeAsync(HostHandover handover)
     };
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
-        { OpenQuestion = headless.Questions.Find };
+        { OpenQuestion = headless.Questions.Find, Leaving = () => plannedStops.HandedOver };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.HoldAttachedFirstPrompt = (launch, prompt, peer, refs) => inboxDelivery.Hold(launch, prompt, peer, refs);
     headless.FirstPromptHeld = inboxDelivery.IsHeld;
@@ -1520,6 +1520,11 @@ async Task<int> ServeAsync(HostHandover handover)
     // An inbox store fault raised or cleared (#7788) changes the Settings host line.
     hostInbox.Changed += control.Refresh;
     HostTurnWait.Push(headless, control);
+    // #8403 (epic #8397): the supervisor's hand-over. Dark: it answers only where <root>\update-owner.json names the supervisor, and nothing
+    // in the product asks yet. It shuts the host to new work with the ask, stops as an update's host.stop does (usage probes abandoned, the hook
+    // intake left for the next host) and exits by its own clock.
+    control.HandOver = new SupervisorHandOver(() => SupervisorHandOver.Owns(AppContext.BaseDirectory), plannedStops.CloseForHandOverAsync,
+        () => { usageMonitor?.AbandonProbesForUpdate(); runningIntake?.PrepareForReplacement(); stop.Cancel(); }, SupervisorHandOver.ExitNow, TimeProvider.System, Log);
     LocalServer? local = null;
     // #8403 (epic #8397): this start's proof, for host.proof and the file beside the record. Dark: only where update-owner.json
     // names the supervisor. It runs beside the start and nothing waits for it; the host never reads it back.
