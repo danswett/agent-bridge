@@ -268,6 +268,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // Native (APNs) registrations; null on a host that cannot send them, which refuses push.apns.*.
     readonly ApnsStore? apns;
 
+    // Native (APNs) registrations; null on a host that cannot send them, which refuses push.apns.*.
+    readonly ApnsStore? apns;
+
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
         RemoteAuthorization? trust = null, ApnsStore? apns = null)
     {
