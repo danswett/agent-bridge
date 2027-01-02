@@ -1429,6 +1429,30 @@ public sealed class ConversationEndPinTests
         Assert.Contains(49740.0, view.Scroller.Targets);
     }
 
+    // Review on #10103 (Q16 P1): an anchor taken before a reply arrived survived the arrival, so the next layout held its
+    // stale top against the landed offset and pulled the view back from the reply's start to where it was (48560 -> 48000).
+    [Fact]
+    public void A_reply_shown_from_its_start_is_not_pulled_back_by_an_anchor_taken_before_it_arrived()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.BlockTopForProbe = 100;
+        view.TakeAnchorForProbe(100);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 49500;
+        view.ArrivalForProbe(560);
+        Assert.Equal([48560.0], view.Scroller.Targets);
+        view.Moved(48560);
+        view.Scroller.Targets.Clear();
+
+        view.BlockTopForProbe = 40;
+        view.LaidOutForProbe();
+        view.DrainForProbe();
+
+        Assert.DoesNotContain(view.Scroller.Targets, t => t < 48560 - 0.5);
+        Assert.False(view.HasAnchor);
+    }
+
     // Owner's Dec 16 case 2: a reader scrolled up only a little, reading the last reply, is not yanked by a new
     // message, short or long.
     [Theory]

@@ -200,6 +200,7 @@ namespace AgentBridge.App
         double anchorAt;
         int responseAnchors = 0;
         Core.ScrollAnchor? anchor;
+        (string Id, double Top)? rowAnchor;
         readonly Microsoft.UI.Dispatching.DispatcherQueue DispatcherQueue = new();
         readonly Microsoft.UI.Xaml.FrameworkElement HistoryLine = new(), HistoryRetry = new(), HistoryEarlier = new();
         readonly ProbeRows HistoryRows = new();
