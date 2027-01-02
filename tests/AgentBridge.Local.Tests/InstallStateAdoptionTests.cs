@@ -122,6 +122,16 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Assert.Equal([Full(V1)], InstallStateFile.NamedFolders(root));
     }
 
+    // More version folders than are read is an inventory that failed, not an installation never converted (#10399).
+    [Fact]
+    public void With_no_record_and_more_folders_than_are_read_no_folder_is_named()
+    {
+        Folder(V1);
+        for (var i = 0; i < 256; i++) { Directory.CreateDirectory(Path.Combine(root, "slots", $"orphan-{i}")); }
+        Assert.Null(InstallStateFile.Adopt(root));
+        Assert.Empty(InstallStateFile.NamedFolders(root));
+    }
+
     // A junction where a link cannot be made without rights (Windows without developer mode).
     static void Link(string link, string target)
     {
