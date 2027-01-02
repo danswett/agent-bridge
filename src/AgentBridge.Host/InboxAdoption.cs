@@ -51,8 +51,11 @@ internal static class InboxAdoption
         Func<Guid, DeliveryQueueItem?> load, DateTimeOffset now)
     {
         var (moved, left) = (0, new List<(Guid, string)>());
-        foreach (var entry in journal.Mailbox(session).Where(e => e.State == "mailboxed"))
+        foreach (var entry in journal.Mailbox(session))
         {
+            // #6697 review: a crash after the close was durable but before its blob went: the rerun removes it (once gone, a no-op).
+            if (entry is { State: "dropped", Reason: "inbox" }) { mailbox.HandedOver(entry.Id); continue; }
+            if (entry.State != "mailboxed") { continue; }
             // Under the session lock that serves and commits reader pages: a message on a page a legacy read already served is never
             // also appended, or it could arrive twice; it waits for that page's commit and a later hand-over.
             lock (mailbox.SessionLock(session))
@@ -67,6 +70,7 @@ internal static class InboxAdoption
                 if (load(entry.Id) is not { } item || journal.SameOffer(item, current.Class) != true) { left.Add((entry.Id, "payload-unavailable")); continue; }
                 if (Admit(session, account, inbox, item, current.Class == "owner", now) is { } refused) { left.Add((entry.Id, refused)); continue; }
                 mailbox.Commit(session, [new MailboxChange(entry.Id, "dropped", "inbox")]);
+                mailbox.HandedOver(entry.Id);
                 moved++;
             }
         }

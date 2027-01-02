@@ -18,14 +18,14 @@ public sealed class InboxAdoptionTests : IDisposable
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
-    bool crash;
+    bool crash, stopOnRemove;
     void Append(byte[] line) { if (crash) { throw new IOException("the host stopped"); } lines.Add(line); }
 
     DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
     MailboxStore Mailbox(DeliveryJournal journal) => new(Path.Combine(root, "mail"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
-        blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
+        blobs.ContainsKey, id => { if (stopOnRemove) { throw new InvalidOperationException("the host stopped"); } blobs.Remove(id); }, () => 2L << 30, _ => { }, time, null);
 
     InboxStore Inbox() => InboxStore.Open(Path.Combine(root, "inbox"), "account", () => time.GetUtcNow());
 
@@ -54,6 +54,7 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.Equal("queued", journal.MailboxOutcome(a.Request, Session, a.Sender)!.Outcome);
 
         Assert.Equal(0, HandOver(inbox, mailbox, journal).Moved); // nothing left: a rerun appends nothing
+        Assert.Empty(blobs); // #6697: the inbox holds them, so no mailbox blob stays behind
         Assert.Equal(3, inbox.Outbox(0).Count);
         using var replayed = Journal(lines.ToArray()); // the hand-over's records replay as valid history, not damage
         Assert.False(replayed.MailboxDamaged);
@@ -75,6 +76,7 @@ public sealed class InboxAdoptionTests : IDisposable
             crash = false;
         }
         Assert.Equal(S.Queued, inbox.Outcome(a.Request)!.Value.Receipt.State);
+        Assert.True(blobs.ContainsKey(a.Request)); // #6697: the close is not durable, so the payload stays
         var rows = inbox.Outbox(0).Count;
         time.Advance(TimeSpan.FromMinutes(5)); // the rerun's envelope is not byte-identical: only the inbox's own record of the id stops a second append
         using var restarted = Journal(lines.ToArray());
@@ -82,6 +84,30 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.Equal((1, 0), HandOver(inbox, Mailbox(restarted), restarted) is var r ? (r.Moved, r.Left.Count) : default);
         Assert.Equal(rows, inbox.Outbox(0).Count);
         Assert.Equal(("dropped", "inbox"), Assert.Single(restarted.Mailbox(Session)) is var e ? (e.State, e.Reason) : default);
+        Assert.Empty(blobs);
+    }
+
+    // #6697 review: a crash after the close was durable but before the blob went: the rerun removes the blob, with nothing appended.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_rerun_after_a_crash_between_close_and_blob_removal_removes_the_blob()
+    {
+        var a = Item("first words");
+        using var inbox = Inbox();
+        using (var journal = Journal())
+        {
+            var mailbox = Mailbox(journal);
+            Assert.Equal(MailboxAdmission.Queued, mailbox.Accept(a, "agent", "normal"));
+            stopOnRemove = true;
+            Assert.ThrowsAny<Exception>(() => HandOver(inbox, mailbox, journal));
+            stopOnRemove = false;
+        }
+        Assert.True(blobs.ContainsKey(a.Request));
+        var rows = inbox.Outbox(0).Count;
+        using var restarted = Journal(lines.ToArray());
+        Assert.Equal(("dropped", "inbox"), Assert.Single(restarted.Mailbox(Session)) is var e ? (e.State, e.Reason) : default);
+        Assert.Equal((0, 0), HandOver(inbox, Mailbox(restarted), restarted) is var r ? (r.Moved, r.Left.Count) : default);
+        Assert.Empty(blobs);
+        Assert.Equal(rows, inbox.Outbox(0).Count);
     }
 
     // Never twice, never another's: a message a legacy read already served, mail of another account, and an id the inbox holds for a
@@ -142,6 +168,7 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.False(lane.HasPending(Session));
         Assert.Equal(0, Run().Moved);
         Assert.Equal(2, inbox.Outbox(0).Count);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(root, "queue"), "*.bin", SearchOption.AllDirectories)); // #6697: no transport payload stays
         // After a host restart the replayed record still says queued, and nothing is restored to the lane.
         using var replayed = Journal(lines.ToArray());
         var restarted = new DeliveryLaneScheduler(replayed, new AgentBridge.Host.Delivery.DeliveryGate(time), _ => (true, true),
@@ -150,10 +177,40 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.False(restarted.HasPending(Session));
     }
 
+    // #6697: an import a crash cut short (the inbox took the first lane item, its record never reached the journal) resumes after a restart:
+    // each item is in the inbox exactly once and no transport payload stays behind.
+    [WindowsFact("the inbox store and the delivery queue are DPAPI-sealed")]
+    public void An_interrupted_lane_import_resumes_with_one_delivery_each_and_no_payload_left()
+    {
+        var queue = new DeliveryQueueStore(Path.Combine(root, "queue"));
+        var (agent, other) = (Item("agent words"), Item("more words"));
+        using var inbox = Inbox();
+        using (var journal = Journal())
+        {
+            var lane = Queued(journal, queue);
+            foreach (var item in new[] { agent, other }) { Assert.True(queue.Save(item)); Enqueue(lane, item); }
+            crash = true;
+            Assert.ThrowsAny<Exception>(() => InboxAdoption.HandOverAll(Session, "account", inbox, Mailbox(journal), journal, lane, queue.TryLoad, time.GetUtcNow()));
+            crash = false;
+        }
+        Assert.Equal([agent.Request], inbox.Outbox(0).Select(o => o.Op).Distinct());
+        Assert.NotNull(queue.TryLoad(agent.Request));
+        using var replayed = Journal(lines.ToArray());
+        var restarted = Queued(replayed, queue);
+        restarted.Restore([agent, other], _ => (() => true, () => false));
+        var r = InboxAdoption.HandOverAll(Session, "account", inbox, Mailbox(replayed), replayed, restarted, queue.TryLoad, time.GetUtcNow());
+        Assert.Equal((2, 0, false), (r.Moved, r.Left.Count, r.Pending));
+        Assert.Equal([agent.Request, other.Request], inbox.Outbox(0).Select(o => o.Op).Distinct());
+        Assert.Equal(2, inbox.Outbox(0).Count);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(root, "queue"), "*.bin", SearchOption.AllDirectories));
+    }
+
     // #7268 review: a lane item moves only with its own payload. A stored item under the same id but with other words or another sender
     // stays in the lane, reported, never admitted; and damaged, unrepaired history refuses an agent item here as it refuses a fresh offer.
-    DeliveryLaneScheduler Lane(DeliveryJournal journal) => new(journal, new AgentBridge.Host.Delivery.DeliveryGate(time), _ => (true, true),
-        (_, _, _) => throw new InvalidOperationException("never typed"), _ => { }, time);
+    DeliveryLaneScheduler Lane(DeliveryJournal journal) => Queued(journal, null);
+
+    DeliveryLaneScheduler Queued(DeliveryJournal journal, DeliveryQueueStore? queue) => new(journal, new AgentBridge.Host.Delivery.DeliveryGate(time),
+        _ => (true, true), (_, _, _) => throw new InvalidOperationException("never typed"), _ => { }, time) { QueueStore = queue };
 
     void Enqueue(DeliveryLaneScheduler lane, DeliveryQueueItem item) => Assert.True(lane.Enqueue(Session,
         new(item.Sender.From, item.Request.ToString("D"), null, time.GetUtcNow(), "normal", 0), item.Body,
