@@ -31,11 +31,18 @@ public sealed record SwitchEntry
     public int? Sessions { get; init; }
     // HostSwitcher's SwitchResult, lower case, where the supervisor made the switch; null for one it did not.
     public string? Result { get; init; }
+    // The exit code of a host the launcher saw crash on the way: beside who asked and why, never instead of it.
+    public string? Crash { get; init; }
     [JsonRequired] public IReadOnlyDictionary<string, SwitchMark> Marks { get; init; } = new Dictionary<string, SwitchMark>();
 
     public bool Has(string phase) => Marks.ContainsKey(phase);
     public SwitchEntry With(string phase, SwitchMark mark) => this with { Marks = new Dictionary<string, SwitchMark>(Marks) { [phase] = mark } };
 }
+
+// What the launcher saw as the host's process ended (HostSupervisor.Exited), in a file of its own beside the host's
+// record. The launcher never writes the host's record, so it can never land over one a running host is completing
+// (#9293 item 4): the next host reads both (WithExit).
+public sealed record LauncherExit([property: JsonRequired] SwitchMark At, int Code, bool Crash);
 
 // Away: the old host gone to the new one serving, as HostSwitcher times SwitchOutcome.HostAway. Relay: the old host
 // gone to the new one's relay connected. Slow: back, but later than HostSwitcher.AwayTarget (d1 = c: still switched).
@@ -61,6 +68,12 @@ public static class SwitchRecord
     public static string? LayoutOf(string? folder) => folder is null ? null : folder.StartsWith("slots/", StringComparison.Ordinal) ? "slot" : "in-place";
 
     public static string HistoryOf(string path) => Path.ChangeExtension(path, null) + ".history.json";
+
+    public static string ExitOf(string path) => Path.ChangeExtension(path, null) + ".exit.json";
+
+    public static LauncherExit? ReadExit(string path) => ReadAs<LauncherExit>(ExitOf(path), 1024) is { At.At.Year: > 2000 } exit ? exit : null;
+
+    public static bool WriteExit(string path, LauncherExit exit) => InstallStateFile.Replace(ExitOf(path), JsonSerializer.SerializeToUtf8Bytes(exit, Json));
 
     public static SwitchEntry? Read(string path) => ReadAs<SwitchEntry>(path, MaxBytes) is { } e && Valid(e) ? e : null;
 
@@ -112,6 +125,20 @@ public static class SwitchRecord
         Marks = e.Marks.Where(m => m.Key is Asked or Closed or Exited).ToDictionary(m => m.Key, m => m.Value),
     };
 
+    // The record as the launcher's last sight of the host's end leaves it; as it was where that sight is no later than
+    // the record's last mark (the record has moved on since). A departure gets the exit time it lacks, and a crash the
+    // code beside who asked; a crash of a host that had served, which nobody announced, is a departure of its own, so
+    // the restart after it is measured too. Any other end of a host that served (3: another host had the profile) is not.
+    public static SwitchEntry? WithExit(SwitchEntry? e, LauncherExit? exit)
+    {
+        if (exit is null || e is not null && e.Marks.Values.Any(m => m.At >= exit.At.At)) { return e; }
+        var pending = Unfinished(e);
+        if (pending is null && !exit.Crash) { return e; }
+        var entry = pending ?? new SwitchEntry { Cause = "crash", From = e?.To }.With(Closed, exit.At);
+        if (exit.Crash) { entry = entry with { Crash = $"0x{unchecked((uint)exit.Code):X8}" }; }
+        return entry.Has(Exited) ? entry : entry.With(Exited, exit.At);
+    }
+
     public static SwitchSummary Summarize(SwitchEntry e)
     {
         var back = Back(e);
@@ -128,7 +155,8 @@ public static class SwitchRecord
             + $"stop->exit {S(Between(e, Closed, Exited))}; exit->start {S(Between(e, Exited, Started))}, start->pipe {S(Between(e, Started, Pipe))}, "
             + $"pipe->stores {S(Between(e, Pipe, Stores))}, start->proof {S(Between(e, Started, Proved))} of {HostSwitcher.ProofWithin.TotalSeconds:0}; "
             + $"relay {S(after(Relay), "+0.0;-0.0")}; keepers {N(e.Keepers)}/{N(e.KeepersBefore)} by {S(after(KeepersBack), "+0.0;-0.0")}; "
-            + $"sessions {N(e.Sessions)}/{N(e.SessionsBefore)}) {e.From ?? "?"} -> {e.To ?? "?"} cause={e.Cause} by={e.By ?? "?"} layout={e.Layout ?? "?"} arch={e.Arch ?? "?"}";
+            + $"sessions {N(e.Sessions)}/{N(e.SessionsBefore)}) {e.From ?? "?"} -> {e.To ?? "?"} cause={e.Cause} by={e.By ?? "?"} layout={e.Layout ?? "?"} arch={e.Arch ?? "?"}"
+            + (e.Crash is { } crashed ? $" crash={crashed}" : "");
         return new(away, Between(e, Exited, Relay), slow, line);
     }
 

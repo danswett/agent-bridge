@@ -1,0 +1,44 @@
+using AgentBridge.Local.Updates;
+using Xunit;
+
+namespace AgentBridge.Local.Tests;
+
+// #8398: the launcher tells the host's own record each end of the host it sees, in a file of its own, in order.
+public sealed class LauncherExitsTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("launcher-exits-").FullName;
+
+    public void Dispose() => Directory.Delete(root, recursive: true);
+
+    string Payload => Path.Combine(root, "slots", "0.1.2-abc");
+
+    [Fact]
+    public void Nothing_is_told_unless_the_supervisor_owns_this_installation_and_the_launcher_serves_a_profile()
+    {
+        Assert.Null(LauncherExits.For(Payload, "default", serves: true, TimeProvider.System));   // no update-owner.json: dark
+        File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), "{\"Owner\":\"supervisor\"}");
+
+        Assert.NotNull(LauncherExits.For(Payload, "default", serves: true, TimeProvider.System));
+        Assert.Null(LauncherExits.For(Payload, "default", serves: false, TimeProvider.System));   // shadow run, say (#9221 item 2)
+        Assert.Null(LauncherExits.For(Payload, null, serves: true, TimeProvider.System));
+        Assert.Null(LauncherExits.For(Path.Combine(root, "build"), "default", serves: true, TimeProvider.System));
+    }
+
+    // #9221 item 3: exits written one at a time in the order seen, so the last one is what the file holds.
+    [Fact]
+    public async Task Each_end_is_written_in_the_order_seen_with_the_mark_taken_as_it_was_seen()
+    {
+        var clock = new FakeClock();
+        var path = InstallStateFile.SwitchPath(root, "default", byHost: true)!;
+        var exits = new LauncherExits(path, clock);
+        var seen = clock.GetUtcNow();
+        for (var i = 1; i <= 200; i++) { exits.Exited(i, crash: i % 2 == 0); }
+        clock.Advance(TimeSpan.FromSeconds(2));   // the pool's delay is not the host's end
+
+        await exits.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
+
+        var last = SwitchRecord.ReadExit(path)!;
+        Assert.Equal((200, true, seen), (last.Code, last.Crash, last.At.At));
+        Assert.Null(SwitchRecord.Read(path));   // never the host's record itself
+    }
+}

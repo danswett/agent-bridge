@@ -12,6 +12,7 @@ public interface ISwitchStore
     SwitchEntry? Read();
     bool Write(SwitchEntry entry);
     bool Append(SwitchEntry entry);
+    LauncherExit? ReadExit() => null;
 }
 
 public sealed class SwitchFile(string path) : ISwitchStore
@@ -19,6 +20,7 @@ public sealed class SwitchFile(string path) : ISwitchStore
     public SwitchEntry? Read() => SwitchRecord.Read(path);
     public bool Write(SwitchEntry entry) => SwitchRecord.Write(path, entry);
     public bool Append(SwitchEntry entry) => SwitchRecord.Append(path, entry);
+    public LauncherExit? ReadExit() => SwitchRecord.ReadExit(path);
 }
 
 // #8398: the host's own record of every stop and start, beside the supervisor's of the switches it makes (a restart
@@ -85,14 +87,14 @@ public sealed class HostSwitch
     // The departure the last host left, read behind the caller and joined to this start; too late once the line is written.
     void Load()
     {
-        var found = Unfinished(store.Read());
+        var found = Unfinished(WithExit(store.Read(), store.ReadExit()));
         if (found is null) { return; }
         lock (gate)
         {
             if (Back(arrival) is not null && (complete || left)) { return; }
             arrival = arrival with
             {
-                Cause = found.Cause, By = found.By, From = found.From, KeepersBefore = found.KeepersBefore, SessionsBefore = found.SessionsBefore,
+                Cause = found.Cause, By = found.By, From = found.From, Crash = found.Crash, KeepersBefore = found.KeepersBefore, SessionsBefore = found.SessionsBefore,
                 Marks = found.Marks.Concat(arrival.Marks).ToDictionary(m => m.Key, m => m.Value),
             };
             // A host that left before it served, and before this was read: the departure it found is what it leaves.
