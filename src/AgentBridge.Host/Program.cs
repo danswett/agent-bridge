@@ -741,9 +741,10 @@ async Task<int> ServeAsync(HostHandover handover)
     inboxDelivery.PersonWrote = headless.Wake;
     // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
     var stuckTime = hostMeter.Time.For("StuckTurnCancelService");
-    _ = new StuckTurnCancelService(source.ReadSnapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
+    var stuckTurns = new StuckTurnCancelService(source.ReadSnapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
         () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.StuckTurnCancelOn: true }, inboxDelivery.Cancel,
-        stuckTime, Log).RunAsync(new ChangeWake(source, stuckTime, StuckTurnCancelService.Poll, StuckTurnCancelService.Bound), stop.Token);
+        stuckTime, Log);
+    _ = stuckTurns.RunAsync(new ChangeWake(source, stuckTime, StuckTurnCancelService.Poll, StuckTurnCancelService.Bound), stop.Token);
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the
@@ -1262,6 +1263,15 @@ async Task<int> ServeAsync(HostHandover handover)
         Holder = () => ChiefWake.Seated(identity.Folder, HostSettings.Load(identity.Folder) is ({ } wakeSettings, null) ? wakeSettings.Agents.ChiefRole : null, service.SeatLive),
         Send = HostMailAsync,
         Pending = HostMailPending,
+    };
+    // #10771: a Chief wake still queued in the inbox is held behind the turn, but never makes it stuck.
+    stuckTurns.HostWakesHeld = session =>
+    {
+        try
+        {
+            return chiefWake.Outstanding(session) is { } wake && hostInbox.OrCreate()?.Outcome(wake)?.Receipt.State == AgentBridge.Inbox.Contract.ReceiptState.Queued ? 1 : 0;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return 0; }
     };
     _ = chiefWake.RunAsync(stop.Token);
     Log(settings.LoadStatus);

@@ -40,15 +40,18 @@ internal sealed class ChiefWake(TimeProvider time, Action<string>? log = null)
         if (now - last < interval) { return false; }
         last = now;
         // Older than one interval (at the minute's check): never held back by again.
-        foreach (var old in sent.Where(s => now - s.Value.At >= interval + Every).Select(s => s.Key).ToList()) { sent.Remove(old); }
+        lock (sent) { foreach (var old in sent.Where(s => now - s.Value.At >= interval + Every).Select(s => s.Key).ToList()) { sent.Remove(old); } }
         if (Send is not { } send || Holder?.Invoke() is not { } to) { return false; }
-        if (sent.TryGetValue(to, out var prior) && Unread(to, prior.Request)) { return false; }
+        if (Outstanding(to) is { } prior && Unread(to, prior)) { return false; }
         var request = Guid.NewGuid();
         if (!await send(to, request, Text(now, minutes)).ConfigureAwait(false)) { return false; }
-        sent[to] = (request, now);
+        lock (sent) { sent[to] = (request, now); }
         log?.Invoke($"chief wake -> {to[..Math.Min(8, to.Length)]}");
         return true;
     }
+
+    // The last wake sent to that session and not yet let go, if any (read by the stuck-turn cancel).
+    internal Guid? Outstanding(string session) { lock (sent) { return sent.TryGetValue(session, out var s) ? s.Request : null; } }
 
     bool Unread(string to, Guid request)
     {

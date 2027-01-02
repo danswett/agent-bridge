@@ -170,4 +170,36 @@ public sealed class ChiefWakeTests : IDisposable
         Assert.Empty(sent);
         Assert.Single(log, l => l.Contains("agents.chiefWake", StringComparison.Ordinal));
     }
+
+    // #10771: the Chief's quiet open turn with only a wake held behind it is not stuck; ordinary mail held there still is.
+    [Fact]
+    public async Task A_wake_alone_never_makes_the_chiefs_quiet_open_turn_cancellable()
+    {
+        Seat(Chief);
+        var wake = Wake();
+        await Pass(wake, 15);
+        var ordinary = 0;
+        var epoch = Guid.NewGuid();
+        var since = time.GetUtcNow();
+        var row = new AgentBridge.Protocol.Session
+        {
+            Id = Chief, Agent = AgentBridge.Protocol.AgentKind.Copilot, Status = AgentBridge.Protocol.SessionStatus.Idle, StatusSince = since, UpdatedAt = since, Activity = new(),
+        };
+        var cancels = 0;
+        var stuck = new StuckTurnCancelService(() => [(row, true)], _ => true,
+            (_, _) => new AgentBridge.Inbox.Keeper.KeeperTurn("t1", since, sent.Count(s => !read.Contains(s.Request)) + ordinary, 0, epoch), () => true,
+            (_, _, _, _, _) => { cancels++; return new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Queued); }, time, log.Add)
+        {
+            HostWakesHeld = session => wake.Outstanding(session) is { } w && !read.Contains(w) ? 1 : 0,
+        };
+        stuck.Pass();
+        time.Advance(StuckTurnCancelService.Hold + TimeSpan.FromMinutes(1));
+        stuck.Pass();
+        Assert.Equal(0, cancels);
+        ordinary = 1;
+        stuck.Pass();
+        time.Advance(StuckTurnCancelService.Hold + TimeSpan.FromMinutes(1));
+        stuck.Pass();
+        Assert.Equal(1, cancels);
+    }
 }
