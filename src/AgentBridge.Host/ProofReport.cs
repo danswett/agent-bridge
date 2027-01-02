@@ -39,8 +39,8 @@ sealed record ProofInputs
 
 // #8403 (epic #8397): the host's proof that it serves, said on every start (HostProof says what each member means). It runs
 // beside the start: nothing waits for it, it reads what the host already holds, and the host never reads it back.
-// It looks every Poll until the report is final: the pipe answers, a whole discovery pass has listed the sessions, and
-// every headless session's keeper has registered; or Within is over, and then whatever is still missing is said by name.
+// It looks every Poll until the report is final: the pipe answers, a whole discovery pass has listed the sessions, every
+// headless session's keeper has registered and the last host's typed-send marks have been read; or Within is over, and then whatever is still missing is said by name.
 // The relay is read at each look and never waited for. A keeper that is not back is named, not failed on: keepers come
 // back on their own clock (11 to 23 s measured), which is outside what a new host controls.
 sealed class ProofReport(ProofInputs host, Action<string> log)
