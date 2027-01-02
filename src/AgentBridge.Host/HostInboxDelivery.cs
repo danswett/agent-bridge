@@ -37,6 +37,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     const int BusyTries = 3;
     internal const string Unavailable = "inbox:unavailable";
     internal const string AppendUnknown = "inbox:append-unknown";
+    internal const string HandingOver = "host:handing-over";
+    // True once this host accepted a supervisor's hand-over (#8403): new replies, answers and held first prompts are then busy, for the next host.
+    internal Func<bool>? Leaving { get; set; }
     // Where a reply's attachments come from; null on a host that takes none (hello does not offer sessions.attach).
     internal AttachmentStore? Attachments { get; set; }
     // An attachment reply's staged files, by session and request key, for its retries: as many as MaxStaged (the oldest goes first), each for
@@ -66,7 +69,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         var result = await AppendAsync(account(), request, peer, ct, first: false);
         // Only a sender marked the owner's (Eng R8): agent mail can come without a Sender (LiteDeliver's typed path when the session turns
         // inbox-owned under it, ReplyService routing it to the inbox), and must not wake. Unmarked person paths wait for MaxHeld.
-        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued)
+        // Not on a host handing over, where a retry only replays its outcome (Copilot on #10794).
+        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued && Leaving?.Invoke() != true)
         {
             try { PersonWrote?.Invoke(request.Id); }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"inbox: a held session could not be woken for a person's message ({e.GetType().Name})"); }
@@ -101,6 +105,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             var question = request.ToolCall is { Length: > 0 } call ? CopilotAcpAdapter.PermissionQuestionId(request.Id, call) : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
             if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
+            // After the retained outcome (Copilot on #10794): a retry of an answer taken is told it; only new work is busy.
+            if (Leaving?.Invoke() == true) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, HandingOver)); }
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
             if (OpenQuestion?.Invoke(request.Id, question) is not { } open) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open")); }
             return Task.FromResult(replies.Answer(request, peer, question, open.Epoch, open.Turn));
@@ -143,6 +149,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (store is null) { return new(AnswerOutcome.Busy, Unavailable); }
         try
         {
+            // New work is busy on a host that is leaving. Copilot on #10794: a retry of a reply already taken is told its retained outcome
+            // instead, and one that may be held but cannot be matched here is unconfirmed: busy would tell its sender nothing was sent. Q43
+            // on #10796: a launch's first prompt is appended all the same (its launch answered Started, so nobody would retry it), unwoken.
+            if (Leaving?.Invoke() == true && !first) { return LeavingReply(store, owner, request, peer); }
             // Read before the store finds a request it already took (a replay across an ownership flip): unconfirmed, never a busy its sender
             // vouches nothingSent; only InboxReplies' gate, after that lookup, is a not-owned busy (#10727 review). A held first prompt stays busy
             // for its own retry; a reply behind it is then first-prompt-pending busy, which is vouched, and rightly: that reply reached no store.
@@ -152,7 +162,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             if (!first && store.LaunchOf(request.Id) is { } launch && held.ContainsKey(launch) &&
                 await DeliverHeldAsync(launch, request.Id, ct) is { Outcome: AnswerOutcome.Busy })
             { return new(AnswerOutcome.Busy, "inbox:first-prompt-pending"); }
-            var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
+            var replies = new InboxReplies(owner, () => store, session => { if (Leaving?.Invoke() != true) { _ = WakeAsync(session); } }, clock);
             // A launch's attachments were staged when its first prompt was held: that append names them as staged then.
             return request.Attachments is { Count: > 0 } && !first
                 ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct, files);
@@ -164,6 +174,14 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             log($"inbox: an append for {request.Id} did not complete ({e.GetType().Name})");
             return new(AnswerOutcome.Busy, AppendUnknown);
         }
+    }
+
+    ReplyResult LeavingReply(InboxStore store, string owner, ReplyRequest request, string? peer)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store.Sent(key) is null) { return new(AnswerOutcome.Busy, HandingOver); }
+        // An attachment reply is matched with the files it was staged with, which a retry's staged claim holds: not looked up here.
+        return (request.Attachments is { Count: > 0 } ? null : new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer))
+            ?? new(AnswerOutcome.Unconfirmed, HandingOver);
     }
 
     // A host-admitted turn cancel (InboxReplies.Cancel) for an inbox-owned session, under the same read-only, account and custody checks as a reply.

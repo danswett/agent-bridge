@@ -98,7 +98,7 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   keyed to those, never to the marker alone, and not to the bootstrap ledger (`stable-entry.json`)
   alone, because with no pointer the root aliases resolve `current\`, which is then what runs
   (#7820). Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
-  holds the setting's one reader) in both of `HostUpdates`' apply paths.
+  holds the setting's one reader). Its callers were both of `HostUpdates`' apply paths, removed with the Home Assistant update path (#8411).
 - **C6** the activation setting itself.
 - **Turning it off** (#7820) is `HostManager.DeactivateSlotsAsync`, behind the same person-only
   guard as turning it on, and refused while an update transaction is recorded or unreadable. It

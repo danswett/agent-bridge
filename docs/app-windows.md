@@ -646,9 +646,10 @@ the reverse). The app restarts its own host onto files already installed once th
 (the host restart, below); any other skew is said, not repaired by itself (the version-skew banner,
 under Ready, below).
 
-The host updater contract (`IHostUpdates` and `UpdateRelease`) lives in
-`AgentBridge.Host.Core.Updates`, independent of the HA adapter. The existing HA update
-controls consume that same contract; this extraction does not disable or remove them.
+The host updater contract (`IHostUpdates` and `UpdateRelease`) still lives in
+`AgentBridge.Host.Core.Updates`. The host's release check implements it for the session watch's
+update notice and installs nothing: the Home Assistant update controls that drove its install are
+removed (#8411).
 
 * Pack id `AgentBridgeApp`, installed in `%LOCALAPPDATA%\AgentBridgeApp`. Not
   `%LOCALAPPDATA%\AgentBridge`: that is the host's data root (device keys, accounts,
@@ -802,7 +803,7 @@ controls consume that same contract; this extraction does not disable or remove 
   the plain reason it wasn't used, never an exception's text.
 
   **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
-  wires the Home Assistant press and Settings' **Check for updates**.
+  wired the Home Assistant press, since removed (#8411), and Settings' **Check for updates**.
   Settings passes `pressed: true` through `ObservedUpdater` to `VelopackUpdater`, which marks
   that async release check as pressed. Parameterless checks remain background checks, including
   after a failed press; `SettingsUpdatePressTests.cs` covers both successful and failed presses.
@@ -1270,8 +1271,8 @@ controls consume that same contract; this extraction does not disable or remove 
     doubling to thirty, plus up to a quarter more at random, saved with the press so a restart
     keeps the wait. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press.
   * A read-only host (`delivery.readOnly`) and one beside a running agent-ha-bridge (G5) update
-    like any other: those rules guard what other devices may do (the Home Assistant Install
-    button below), and replacing the app and host touches neither the agents' consoles nor
+    like any other: those rules guard what other devices may do, and replacing the app and host
+    touches neither the agents' consoles nor
     agent-ha-bridge. That is how a shadow beside agent-ha-bridge keeps itself current.
   * It never installs while another profile's app or host runs from this installation (Velopack
     stops every process in the package and restarts only this profile). Running apps, hosts and
@@ -1463,7 +1464,7 @@ controls consume that same contract; this extraction does not disable or remove 
   presses of each kind from a device in ten minutes ([v1-update.md](protocol/v1-update.md#how-often)). The host
   takes these presses only through the relay, only from a device listed as a person's (`pwa` or
   `app`, never a machine), and none on a read-only machine (`delivery.readOnly`, or
-  agent-ha-bridge running, G5): those rules are #112's for Home Assistant's Install button.
+  agent-ha-bridge running, G5): those rules were #112's for Home Assistant's Install button, since removed (#8411).
   Package acquisition keeps its accepted release, source fingerprint, checksum and retry attempt
   in `updateDownloadTarget` before downloading; preferences replace atomically, and a failed intent
   write starts no download. Restart retains the ten-minute exponential hold (capped at four hours),
@@ -1475,18 +1476,11 @@ controls consume that same contract; this extraction does not disable or remove 
   TLS failures name downloading or applying and retain the original exception chain in memory;
   only exception types/HRESULTs persist, not certificate or endpoint text. Recovery neither
   replays Install consent nor retries an apply handoff; TLS, halt, digest and handoff checks remain.
-* The host can start an update too: the Home Assistant connector's Install button
-  ([ha-connector.md](ha-connector.md), stage 6) for a machine driven from the dashboard. It
-  uses the same feed and the app's "Include pre-releases" for its profile
-  (`<profile>-settings.json` beside `feed.txt`), downloads, calls
-  `WaitExitThenApplyUpdates` (silent, restarting the app with `--background --profile
-  <the host's profile>`) and stops as on Ctrl+C. Update.exe applies the release once the host
-  has exited, force-stops everything still running from the package folder (the app, and every
-  other profile's host), and starts the app again in the background for that profile, which
-  starts the host. Another profile's host comes back as after an update from the app: at its next
-  start. Hence a read-only host serves no Install button, and an agent's press of it is refused. Update.exe outlives the host
-  that started it, so the update hooks may find their ancestry incomplete and leave the host
-  alone (`LifecycleGuard`); the app's own start brings it back either way.
+* The host starts no update itself. The Home Assistant connector's Install button did, through
+  the host's own updater; both are removed (#8411, [ha-connector.md](ha-connector.md), stage 6).
+  The host still checks the same feed, with the app's "Include pre-releases" for its profile, for
+  the session watch's update notice; asked to download or apply a release, it answers that the app
+  installs it.
 * Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes every profile's logon
   task that runs from this installation's root (#8416; another copy's stays, and this profile's
   own goes even when Task Scheduler cannot show its action),
@@ -1525,6 +1519,34 @@ Results retain the operation step, target/observed versions, actual exit/native 
 code when available, offset-bearing observation time and monotonic elapsed time,
 without copying exception messages or inventing holder PID/path evidence.
 
+### Every switch measures itself (#8398)
+
+D8 (#8397) is that an update leaves the host away for no more than 5 s. Until this there
+were three stopwatch cycles from one machine and nothing else, so every switch of a
+profile's host now has a record of its phases. It is a measurement and nothing else:
+nothing reads it to decide anything, and a record that is missing, from another format,
+damaged or over 16 KiB is "no measurement", never an error. Dark: nothing in the product
+writes it yet, and what does will run only where `update-owner.json` names the supervisor.
+
+**Where.** Beside the install record and the host's proof, one per profile:
+`<root>\host-switch.<profile>.json` (the last switch, replaced whole by a rename) and
+`host-switch.<profile>.history.json` (the last 50, oldest first), each dot in the profile's name written as `~` (#10807). A machine with no
+installation (a build folder) has none. (`SwitchRecord` in `AgentBridge.Local/Updates`.)
+
+**The numbers.** *Host away* is the old host gone (`exited`) to the new one serving: the
+supervisor's read of its proof (`proved`), or else the later of its pipe listening and its
+stores open. It is HostSwitcher's `HostAway`, from the same two instants. Before it, the
+*hand-over* (`asked` to `exited`) has its own 3 s budget, and after the start the proof
+has its 20 s (HostSwitcher). A switch whose host is away longer than 5 s but proves itself
+inside the 20 s stays switched and its line says `slow (over 5 s)` (#10749, owner decision
+d1 = c: slowness is never a reason to go back); a failed proof says `failed`. Marks of
+one process are compared on its monotonic clock, marks of two by wall clock, and where that
+clock went back in between the phase reads `?`, never a negative time:
+
+```
+switch: host away 0.7 s (hand-over 0.4 of 3: ask->stop ?, stop->exit ?; exit->start 0.0, start->pipe ?, pipe->stores ?, start->proof 0.7 of 20; relay ?; keepers ?/? by ?; sessions ?/?) 0.1.4 -> 0.1.5 cause=update by=supervisor layout=? arch=?
+```
+
 ### Releases and updates: every merge to main is a pre-release
 
 **Planned change (owner decision, Nov 23, as Eng R8b ruled; proposed, not yet built).** Main is green on build and test only.
@@ -1540,8 +1562,8 @@ app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's j
 select (docs only, say) builds and publishes nothing. Installed copies include pre-releases by
 default and download them in the background, then wait for the person's **Restart to update**
 (Updates in the background, above); Settings, **Check for updates** and **Restart to update**,
-downloads and installs at once, as does the Home Assistant
-connector's Install button on a machine the dashboard drives.
+downloads and installs at once. The Home Assistant connector's Install button did too, on a
+machine the dashboard drove; it is removed (#8411), and the host installs nothing itself.
 
 * **Version** `0.1.<CI run number>`. The number is the CI workflow's own count, shared by pull
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.

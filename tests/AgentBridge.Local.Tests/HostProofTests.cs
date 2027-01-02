@@ -149,6 +149,7 @@ public sealed class HostProofTests : IDisposable
         var suffix = dotted[profile.Length..];
         Assert.NotEqual(Path.ChangeExtension(path, null) + suffix + ".json", InstallStateFile.ProofPath(root, dotted), StringComparer.OrdinalIgnoreCase);
         Assert.NotEqual(InstallStateFile.ProfilePath(root, "host-proof", profile, suffix), InstallStateFile.ProofPath(root, dotted), StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(SwitchRecord.HistoryOf(InstallStateFile.SwitchPath(root, profile)!), InstallStateFile.SwitchPath(root, dotted), StringComparer.OrdinalIgnoreCase);
 
         Assert.True(InstallStateFile.WriteProof(root, Said(profile: profile)));
         Assert.True(InstallStateFile.WriteProof(root, Said(profile: dotted) with { Pid = 5000 }));
