@@ -1,4 +1,5 @@
 using AgentBridge.App.Core;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // #4468: what installs unasked goes at any time by default (owner, Dec 13 10:27 PT: no 02:00-05:00 window); a person may
@@ -140,5 +141,206 @@ public sealed class InstallWindowTests
     {
         var night = InstallWindow.Of(new AppPreferences { InstallWindowStart = "23:00", InstallWindowEnd = "01:00", InstallWindowZone = "UTC" });
         Assert.Equal(open, night.IsOpen(Utc(utc)));
+    }
+
+    // #8409 (D2 "at once, everywhere"; Eng R7b): a saved Restart to update or hold reads as At once, once, and the
+    // window hours a person set are kept for Daily window. A window chosen without either stays the window.
+    [Theory]
+    [InlineData(UpdateWhenReady.RestartToUpdate, false)]
+    [InlineData(UpdateWhenReady.RestartToUpdate, true)]
+    [InlineData(UpdateWhenReady.InstallBetweenTurns, true)]
+    [InlineData(null, true)]
+    public void A_saved_Restart_to_update_or_hold_reads_as_At_once_and_keeps_the_hours(UpdateWhenReady? when, bool hold)
+    {
+        var migrated = UpdateWhenMigration.Apply(new AppPreferences { WhenUpdateReady = when, InstallHold = hold, InstallWindowStart = "01:30", InstallWindowEnd = "04:00" }, savedRestartToUpdate: true);
+
+        Assert.Equal((UpdateWhenReady.InstallBetweenTurns, false, true), (migrated.WhenReady, migrated.InstallHold, migrated.UpdateWhenMigrated));
+        // Unset while At once, so an older app slot reading the same preferences installs at any hour too.
+        Assert.Equal(((string?)null, (string?)null, "01:30", "04:00"), (migrated.InstallWindowStart, migrated.InstallWindowEnd, migrated.InstallWindowKeptStart, migrated.InstallWindowKeptEnd));
+        Assert.True(InstallWindow.Of(migrated).AllDay);
+    }
+
+    [Fact]
+    public void A_window_chosen_without_a_hold_stays_the_window_and_the_migration_runs_once()
+    {
+        var window = UpdateWhenMigration.Apply(new AppPreferences { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" }, savedRestartToUpdate: false);
+        Assert.Equal(("02:00", "05:00", true), (window.InstallWindowStart, window.InstallWindowEnd, window.UpdateWhenMigrated));
+        Assert.False(InstallWindow.Of(window).AllDay);
+
+        // Whatever is set after the migration (the supervisor's own hold, say) is not migrated again.
+        var later = window with { InstallHold = true, WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
+        Assert.Same(later, UpdateWhenMigration.Apply(later, savedRestartToUpdate: true));
+    }
+
+    [Fact]
+    public void Preferences_read_from_disk_are_migrated()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8409-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","installHold":true}""");
+            Assert.Equal((UpdateWhenReady.InstallBetweenTurns, false, true), (AppPreferences.Load(file) is var p ? (p.WhenReady, p.InstallHold, p.UpdateWhenMigrated) : default));
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 Q2: an ordinary start that finds nothing to migrate still saves the marker, so a hold set in the file before
+    // the next start (the supervisor's own) is kept by it rather than migrated to At once.
+    [Fact]
+    public void A_hold_set_after_a_start_that_migrated_nothing_is_kept_by_the_next_start()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, "{\"setUp\":true,\"installWindowStart\":\"02:00\",\"installWindowEnd\":\"05:00\"}");
+            Assert.False(AppPreferences.Load(file).InstallHold);
+
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            json["installHold"] = true;
+            File.WriteAllText(file, json.ToJsonString());
+
+            Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: a migration that cannot be saved is not in effect, so the hold the file still holds keeps holding,
+    // and the next start tries again.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void A_migration_that_cannot_be_saved_leaves_the_preferences_as_read_and_the_next_load_retries()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","installHold":true}""");
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var held = AppPreferences.Load(file);
+                Assert.Equal((UpdateWhenReady.RestartToUpdate, true, false), (held.WhenReady, held.InstallHold, held.UpdateWhenMigrated));
+            }
+            var migrated = AppPreferences.Load(file);
+            Assert.Equal((UpdateWhenReady.InstallBetweenTurns, false, true), (migrated.WhenReady, migrated.InstallHold, migrated.UpdateWhenMigrated));
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: only a saved restartToUpdate is the legacy choice. A value this version does not know reads as Restart
+    // to update ([UnknownAs]) and still waits for the person's press, before and after the migration.
+    // The marker is written into the file as read, changing only what the migration changed, so a later version that knows
+    // the unknown value (or a field this one has no property for) still finds it.
+    [Theory]
+    [InlineData("restartToUpdate", UpdateWhenReady.InstallBetweenTurns, null)]
+    [InlineData("someLaterMode", UpdateWhenReady.RestartToUpdate, "someLaterMode")]
+    public void Only_an_explicit_Restart_to_update_is_migrated_never_a_value_this_version_does_not_know(string saved, UpdateWhenReady reads, string? onDisk)
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, $$"""{"whenUpdateReady":"{{saved}}","laterField":7}""");
+            Assert.Equal((reads, true), (AppPreferences.Load(file) is var p ? (p.WhenReady, p.UpdateWhenMigrated) : default));
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal((onDisk, 7, true), ((string?)raw["whenUpdateReady"], (int)raw["laterField"]!, (bool)raw["updateWhenMigrated"]!));
+            Assert.Equal(reads, AppPreferences.Load(file).WhenReady);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // A bare file name is the current directory's, as it was before the first load saved anything.
+    [Fact]
+    public void Preferences_named_without_a_directory_are_migrated_in_the_current_one()
+    {
+        var name = $"ab-8782-{Guid.NewGuid():N}.json";
+        try
+        {
+            File.WriteAllText(Path.GetFullPath(name), """{"whenUpdateReady":"restartToUpdate"}""");
+            Assert.Equal((UpdateWhenReady.InstallBetweenTurns, true), (AppPreferences.Load(name) is var p ? (p.WhenReady, p.UpdateWhenMigrated) : default));
+            Assert.Contains("updateWhenMigrated", File.ReadAllText(Path.GetFullPath(name)));
+        }
+        finally { File.Delete(Path.GetFullPath(name)); }
+    }
+
+    // Another app session's save between this read and the migration's write is not overwritten: the file is read again
+    // and that is what is migrated.
+    [Fact]
+    public void A_save_by_another_session_after_the_read_is_migrated_not_overwritten()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        var raced = 0;
+        void Other(string path)
+        {
+            if (path == file && Interlocked.Exchange(ref raced, 1) == 0) { File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","autoUpdate":false}"""); }
+        }
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate"}""");
+            AppPreferences.BeforeMigrationSave += Other;
+            var p = AppPreferences.Load(file);
+            Assert.Equal((false, UpdateWhenReady.InstallBetweenTurns, true), (p.AutoUpdate, p.WhenReady, p.UpdateWhenMigrated));
+            Assert.Equal((false, true), (AppPreferences.Load(file) is var again ? (again.AutoUpdate, again.UpdateWhenMigrated) : default));
+        }
+        finally { AppPreferences.BeforeMigrationSave -= Other; File.Delete(file); }
+    }
+
+    // #8782 review: after a migration that could not be saved, a save of any other setting saves the marker with it, so a
+    // hold the supervisor sets before the next start is kept by it rather than migrated away.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void Any_save_after_a_migration_that_could_not_be_saved_finishes_it()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","installHold":true}""");
+            AppPreferences held;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) { held = AppPreferences.Load(file); }
+            Assert.False(held.UpdateWhenMigrated);
+
+            (held with { Toasts = !held.Toasts }).Save(file);
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal((true, false), ((bool)raw["updateWhenMigrated"]!, raw["installHold"] is { } h && (bool)h));
+
+            raw["installHold"] = true;
+            File.WriteAllText(file, raw.ToJsonString());
+            Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: a first start, with no file yet, saves the marker alone, so a hold set before the next start is kept.
+    [Fact]
+    public void A_start_with_no_preferences_file_saves_the_marker_alone()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            Assert.True(AppPreferences.Load(file).UpdateWhenMigrated);
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal(new[] { "updateWhenMigrated" }, raw.Select(p => p.Key));
+
+            File.WriteAllText(file, """{"updateWhenMigrated":true,"installHold":true}""");
+            Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: an ordinary save waits while another app session holds the file for its migration's read, comparison
+    // and write.
+    [Fact]
+    public void A_save_waits_while_another_session_holds_the_preferences()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            Thread saving;
+            using (AppPreferences.Exclusive(file))
+            {
+                saving = new Thread(() => new AppPreferences { Toasts = false }.Save(file));
+                saving.Start();
+                Assert.False(saving.Join(TimeSpan.FromMilliseconds(500)));
+                Assert.False(File.Exists(file));
+            }
+            Assert.True(saving.Join(TimeSpan.FromSeconds(30)));
+            Assert.False(AppPreferences.Load(file).Toasts);
+        }
+        finally { File.Delete(file); }
     }
 }
