@@ -7,6 +7,8 @@ namespace AgentBridge.App.Core;
 public sealed record HistoryRow(string Id, HistoryDisclosure? Disclosure, string? Prompt, IReadOnlyList<ConversationBlock> Blocks, string? Note, HistoryTimes? Times = null)
 {
     public IReadOnlyList<HistoryItem> Items { get; init; } = [];
+    // The delegate lines after this turn, before the next (ui.md 6.4, #661 D1): the card's, kept per turn.
+    public DelegateLines? Gap { get; init; }
     // Where each time is drawn (ui.md 6.4 Time on messages): a prompt you didn't type has its time on
     // its label line, yours under it at the trailing edge; the reply's is above its text. Null draws nothing.
     public MessageStamp? PromptBeside => Disclosure is null ? null : Times?.Prompt;
