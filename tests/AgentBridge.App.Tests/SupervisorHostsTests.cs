@@ -107,8 +107,8 @@ public sealed class SupervisorHostsTests : IDisposable
         var info = Assert.Single(started);
         Assert.Equal((Path.Combine(folder, HostImage), folder), (info.FileName, info.WorkingDirectory));
         Assert.Equal(["serve", "--profile", "work"], info.ArgumentList);
-        // Its payload is held as a launch holds it, for as long as the host runs.
-        Assert.ThrowsAny<IOException>(() => File.WriteAllText(Path.Combine(folder, HostImage), "changed"));
+        // Its payload is held as a launch holds it, for as long as the host runs (a share lock only Windows enforces).
+        if (OperatingSystem.IsWindows()) { Assert.ThrowsAny<IOException>(() => File.WriteAllText(Path.Combine(folder, HostImage), "changed")); }
         Assert.True(hosts.End(42, Ticks));
         File.WriteAllText(Path.Combine(folder, HostImage), "changed");
     }
