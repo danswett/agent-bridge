@@ -1,7 +1,7 @@
 namespace AgentBridge.Local.Updates;
 
 // #6527 (epic #8397): one look of the supervisor, the first caller of Reconcile and HostSwitcher. Before it, a host that
-// failed to start after an update was only said ("the host failed to start 3 times after the update", VM7, Dec 8) and
+// failed to start after an update was only said ("the host failed to start 3 times after the update", on one VM, Dec 8) and
 // the machine stayed on the release that broke it. Here every look reads the record and the verified version folders
 // from disk, so nothing is remembered between looks but the record: a release whose host does not prove itself is left
 // for the version that worked, the failure is counted on disk, and after three the release is held. What is not on disk
@@ -13,6 +13,8 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
     public sealed record Seen(IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered);
 
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(50);
+    // HostSwitcher's Calls, handed on when set: tests count the switch's calls so the fake clock waits for each to land.
+    public Action<Action>? Calls { get; init; }
 
     public async Task<Step> LookAsync(CancellationToken ct = default)
     {
@@ -41,8 +43,10 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 if (hosts.Start(start.Profile, start.Version) is null) { log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}"); }
                 break;
             case Step.Switch to:
+                var switcher = Calls is { } calls ? new HostSwitcher(hosts, Write, time, log) { Poll = Poll, Calls = calls }
+                    : new HostSwitcher(hosts, Write, time, log) { Poll = Poll };
                 // A fallback is started only from a folder this look saw verify (#10777).
-                await new HostSwitcher(hosts, Write, time, log) { Poll = Poll }.RunAsync(to.Profile, state!, to.To, to.Old,
+                await switcher.RunAsync(to.Profile, state!, to.To, to.Old,
                     v => folders.Any(f => f.Verifies && Reconcile.SameFolder(f.Version.Folder, v.Folder)), ct).ConfigureAwait(false);
                 break;
             case Step.Nothing nothing:

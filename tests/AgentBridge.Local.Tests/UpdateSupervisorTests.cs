@@ -16,7 +16,7 @@ public sealed class UpdateSupervisorTests : IDisposable
         File.WriteAllText(Path.Combine(root, version.Folder) + ".verified.json", "{\"Target\":{}}");
     }
 
-    // #6527 (VM7, Dec 8: "the host failed to start 3 times after the update", and the machine stayed on that release).
+    // #6527 (one VM, Dec 8: "the host failed to start 3 times after the update", and the machine stayed on that release).
     // Each look is a new supervisor, as after a restart: the count lives only in the record on disk.
     [Fact]
     public void A_release_whose_host_fails_to_start_three_times_is_returned_from_each_time_then_held_until_its_hold_ends()
@@ -30,7 +30,7 @@ public sealed class UpdateSupervisorTests : IDisposable
         var log = new List<string>();
         Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
             _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
-            machine.Time, log.Add) { Poll = TimeSpan.FromMilliseconds(10) }.LookAsync());
+            machine.Time, log.Add) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
 
         for (var failed = 1; failed <= InstallState.FailedProofLimit; failed++)
         {
@@ -64,7 +64,7 @@ public sealed class UpdateSupervisorTests : IDisposable
 
         var step = machine.Pump(new UpdateSupervisor(root, machine,
             _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }).LookAsync());
+            machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
 
         Assert.IsType<Step.RebuildState>(step);
         var record = InstallStateFile.Read(root).State!;
@@ -86,7 +86,7 @@ public sealed class UpdateSupervisorTests : IDisposable
 
         var step = machine.Pump(new UpdateSupervisor(root, machine,
             _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10) }.LookAsync());
+            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
 
         Assert.IsType<Step.Switch>(step);
         Assert.DoesNotContain($"start {Works.Version}", machine.Effects);
@@ -106,7 +106,7 @@ public sealed class UpdateSupervisorTests : IDisposable
 
         var step = machine.Pump(new UpdateSupervisor(root, machine,
             _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
-            machine.Time, _ => { }).LookAsync());
+            machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
 
         Assert.IsType<Step.Nothing>(step);
         var after = InstallStateFile.Read(root).State!;
