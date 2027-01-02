@@ -178,8 +178,8 @@ public sealed class HeadlessHistoryTests
         kept = new() { Turns = [Turn(Reply("r1", "same"))] };
         Assert.Equal(parts[0].Id, (await Read()).Single().Id);
         kept = new() { Turns = [Turn(Reply("r1", "same"), tool, Reply("r3", "same"), Reply("r4", "?"))] };
-        // More replies than activity's: only one of a main reply's exact words is named, and a reply not found is passed over (#10793 review).
-        Assert.Equal([activity.ReplyIds![0]!, "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
+        // More replies than activity's: only one of a main reply's exact words is named, the later of two (#10793 review).
+        Assert.Equal(["r1", "c1", activity.ReplyIds![0]!, "r4"], (await Read()).Select(p => p.Id));
     }
 
     // #10386: a steer (an inbox delivery) the runtime took mid-turn starts activity's next turn, so the page names the keeper's steer turn
@@ -305,11 +305,46 @@ public sealed class HeadlessHistoryTests
         Assert.Equal([(activity.ResponseId!, "Found 3 more problems."), ("r1", "Tests first.")], parts);
     }
 
-    static Activity Said(params string[] replies) => new()
+    static Activity MainSaid(params string[] replies) => new()
     {
-        Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "main", ReplyIds = ["main"], Response = replies[^1],
-        ReplyPrints = [AgentBridge.Host.Core.Parsing.SessionState.PrintOf(replies[^1])],
+        Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = $"m{replies.Length}", ReplyIds = [.. replies.Select((_, i) => $"m{i + 1}")],
+        Response = replies[^1], ReplyPrints = [.. replies.Select(AgentBridge.Host.Core.Parsing.SessionState.PrintOf)],
     };
+
+    static List<(string Id, string? Text)> Replies(HistoryTurn kept, Activity activity) => [.. SessionService.Live(new HistoryResult { Turns = [kept] }, activity)
+        .Turns![0].Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => (p.Id, p.Text))];
+
+    // #10793 review: a delegate's early reply of the same words as a later main one loses to it, so the main reply before that is named too.
+    [Fact]
+    public void A_delegates_early_reply_of_a_main_replys_words_does_not_take_its_name()
+    {
+        Assert.Equal([("r0", "Done."), ("m1", "First"), ("m2", "Done.")], Replies(Kept("Done.", "First", "Done."), MainSaid("First", "Done.")));
+    }
+
+    // #10793 review: a delegate's reply after the main agent's, of the same words, still leaves each main reply named once and no words lost.
+    [Fact]
+    public void A_delegates_later_reply_of_a_main_replys_words_leaves_each_main_reply_named_once()
+    {
+        var replies = Replies(Kept("First", "Done.", "Done."), MainSaid("First", "Done."));
+        Assert.Equal(["First", "Done.", "Done."], replies.Select(r => r.Text));
+        Assert.Equal(("m1", "First"), replies[0]);
+        Assert.Single(replies, r => r.Id == "m2");
+        Assert.Equal(3, replies.Select(r => r.Id).Distinct().Count());
+    }
+
+    // #10793 review: a completed final main reply over the keeper's limit is named too, keeping the keeper's end of it and its cut.
+    [Fact]
+    public void A_final_main_reply_over_the_keepers_limit_is_named_and_stays_cut()
+    {
+        var longer = string.Concat(Enumerable.Repeat("long words ", 2000)) + "end.";
+        var end = Limits.KeepEnd(longer, HistoryLimits.Response).Text!;
+        var turn = Kept("Delegate said.", end);
+        turn = turn with { Parts = [.. turn.Parts.Select(p => p.Text == end ? p with { Truncated = true } : p)] };
+        var activity = MainSaid(longer) with { Response = end, ResponseTruncated = true };
+        var part = SessionService.Live(new HistoryResult { Turns = [turn] }, activity).Turns![0].Parts.Single(p => p.Text == end);
+        Assert.Equal(("m1", true), (part.Id, part.Truncated == true));
+        Assert.Equal(("r0", "Delegate said."), Replies(turn, activity)[0]);
+    }
 
     static HistoryTurn Kept(params string[] replies) => Said("k1", "own", replies) with
     {
@@ -320,19 +355,19 @@ public sealed class HeadlessHistoryTests
     [Fact]
     public void A_delegates_reply_ending_as_the_main_agents_does_keeps_its_name_and_words()
     {
-        var parts = SessionService.Live(new HistoryResult { Turns = [Kept("Delegate finished: Done.", "Done.")] }, Said("Done."))
+        var parts = SessionService.Live(new HistoryResult { Turns = [Kept("Delegate finished: Done.", "Done.")] }, MainSaid("Done."))
             .Turns![0].Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => (p.Id, p.Text));
-        Assert.Equal([("r0", "Delegate finished: Done."), ("main", "Done.")], parts);
+        Assert.Equal([("r0", "Delegate finished: Done."), ("m1", "Done.")], parts);
     }
 
     // A delegate's reply of the very same words as the main agent's: one of them is named as activity names it, and no words are lost.
     [Fact]
     public void A_delegates_reply_of_the_main_agents_very_words_names_one_and_loses_none()
     {
-        var parts = SessionService.Live(new HistoryResult { Turns = [Kept("Done.", "Done.")] }, Said("Done."))
+        var parts = SessionService.Live(new HistoryResult { Turns = [Kept("Done.", "Done.")] }, MainSaid("Done."))
             .Turns![0].Parts.Where(p => p.Kind == HistoryPartKind.Response).ToList();
         Assert.Equal(["Done.", "Done."], parts.Select(p => p.Text));
-        Assert.Single(parts, p => p.Id == "main");
+        Assert.Single(parts, p => p.Id == "m1");
         Assert.Equal(2, parts.Select(p => p.Id).Distinct().Count());
     }
 
