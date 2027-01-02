@@ -47,7 +47,7 @@ public sealed class SwitchStatusTests
         try
         {
             var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
-            var path = InstallStateFile.SwitchPath(root, "default", byHost: true)!;
+            var path = InstallStateFile.ProfilePath(root, "host-switch", "default", ".host")!;
             var measured = new HostSwitch(new SwitchFile(path), "0.1.1", _ => { }, "in-place", clock.GetUtcNow(), clock, (_, _) => Task.Delay(Timeout.Infinite), "old") { Counts = () => (3, 4) };
             measured.Mark(SwitchRecord.Pipe);
             measured.Mark(SwitchRecord.Stores, 4);

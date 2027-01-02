@@ -578,7 +578,7 @@ async Task<int> ServeAsync(HostHandover handover)
     HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
     // #8398, dark until update-owner.json names the supervisor: this host's own record of its stop and start (HostSwitch).
     var switches = AgentBridge.Local.Updates.UpdateOwner.RootOf(AppContext.BaseDirectory) is { } installRoot && AgentBridge.Local.Updates.UpdateOwner.Supervisor(installRoot)
-        && AgentBridge.Local.Updates.InstallStateFile.SwitchPath(installRoot, profile, byHost: true) is { } switchPath
+        && AgentBridge.Local.Updates.InstallStateFile.ProfilePath(installRoot, "host-switch", profile, ".host") is { } switchPath
         ? new AgentBridge.Local.Updates.HostSwitch(new AgentBridge.Local.Updates.SwitchFile(switchPath), HostVersion(), Log,
             AgentBridge.Local.Updates.SwitchRecord.LayoutOf(AgentBridge.Local.Updates.InstallStateFile.FolderOf(AppContext.BaseDirectory)))
         : null;
