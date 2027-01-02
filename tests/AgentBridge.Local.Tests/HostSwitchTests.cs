@@ -113,6 +113,7 @@ public sealed class HostSwitchTests : IDisposable
 
         slow.Release.Set();
         await updated.Task.WaitAsync(Prompt);   // Flushed does not order it: the late read queues its notice after any snapshot
+        await back.Flushed.WaitAsync(Prompt);   // taken now it covers the late read's saves, so none is writing as the root is deleted
         string[] copy; lock (seen) { copy = [.. seen]; }
         Assert.Equal(["unknown", "update"], copy);
     }
