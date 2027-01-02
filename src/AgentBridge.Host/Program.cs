@@ -668,7 +668,12 @@ async Task<int> ServeAsync(HostHandover handover)
     source.Headless = Owned;
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
-    IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
+    // #8403 (decision D3): each typed send is marked in the profile before its worker starts and unmarked when it ends, so a host the supervisor
+    // ends mid-send leaves the next one able to say which message may not have arrived. Dark: marks are written, and the last host's read (off
+    // this thread), only where update-owner.json names the supervisor.
+    var typedSends = new TypedSendMarks(identity.Folder, () => SupervisorHandOver.Owns(AppContext.BaseDirectory), InboxHolders, TimeProvider.System, Log);
+    if (SupervisorHandOver.Owns(AppContext.BaseDirectory)) { _ = typedSends.Previous(); }
+    IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(typedSends.Over(inner), InboxHolders, inputOwnership, Log);
     // Five-second samples for sessions or feeds; otherwise only the minute host-log cadence.
     // The R5 host health watch runs whenever the session watch does (push on), and reads the samples (#6579).
     var hostWatch = settings.SessionWatch && settings.Push;
