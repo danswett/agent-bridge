@@ -304,6 +304,37 @@ public sealed class HeadlessHistoryTests
         Assert.Equal([(activity.ResponseId!, "Found 3 more problems."), ("r1", "Tests first.")], parts);
     }
 
+    static Activity Said(params string[] replies) => new()
+    {
+        Turn = "t", UserMessage = "own", ResponseTurn = "t", ResponseId = "main", ReplyIds = ["main"], Response = replies[^1],
+        ReplyPrints = [AgentBridge.Host.Core.Parsing.SessionState.PrintOf(replies[^1])],
+    };
+
+    static HistoryTurn Kept(params string[] replies) => Said("k1", "own", replies) with
+    {
+        Parts = [.. Said("k1", "own", replies).Parts.SelectMany((p, i) => new[] { p, new HistoryPart { Id = $"c{i}", Kind = HistoryPartKind.Tool, At = p.At } })],
+    };
+
+    // Q42 on #10793: a delegate's reply that ends as the main agent's does is not the main agent's.
+    [Fact]
+    public void A_delegates_reply_ending_as_the_main_agents_does_keeps_its_name_and_words()
+    {
+        var parts = SessionService.Live(new HistoryResult { Turns = [Kept("Delegate finished: Done.", "Done.")] }, Said("Done."))
+            .Turns![0].Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => (p.Id, p.Text));
+        Assert.Equal([("r0", "Delegate finished: Done."), ("main", "Done.")], parts);
+    }
+
+    // A delegate's reply of the very same words as the main agent's: one of them is named as activity names it, and no words are lost.
+    [Fact]
+    public void A_delegates_reply_of_the_main_agents_very_words_names_one_and_loses_none()
+    {
+        var parts = SessionService.Live(new HistoryResult { Turns = [Kept("Done.", "Done.")] }, Said("Done."))
+            .Turns![0].Parts.Where(p => p.Kind == HistoryPartKind.Response).ToList();
+        Assert.Equal(["Done.", "Done."], parts.Select(p => p.Text));
+        Assert.Single(parts, p => p.Id == "main");
+        Assert.Equal(2, parts.Select(p => p.Id).Distinct().Count());
+    }
+
     // Q35 R2 (#10719): a turn the live reply outgrows is cut, and the page says it is partial.
     [Fact]
     public void A_turn_its_live_reply_outgrows_makes_the_page_partial()

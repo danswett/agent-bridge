@@ -36,16 +36,16 @@ internal sealed class SessionState
     // Whether the main agent asked for tools since its latest reply. A keeper joins a reply said straight after another into one part,
     // which neither id names: the two have one place, unnamed (Q35, #10719).
     public bool ToolsSince;
-    // How each place in ReplyIds ends (its latest reply's last words): a keeper turn can also hold a delegate's words, which the host then
-    // tells from the main agent's by these (S59).
-    public IReadOnlyList<string?>? ReplyEnds;
-    public const int ReplyEnd = 200;
-    public static string? EndOf(string? text) => text?.ReplaceLineEndings("\n").Trim() is { Length: > 0 } t ? t[^Math.Min(t.Length, ReplyEnd)..] : null;
+    // Each place in ReplyIds' reply, as its whole words' length and SHA-256 (null for a place the keeper joins): a keeper turn can also hold a
+    // delegate's words, which the host then tells from the main agent's by these (S59; whole words, never an ending, Q42 on #10793).
+    public IReadOnlyList<string?>? ReplyPrints;
+    public static string? PrintOf(string? text) => text?.ReplaceLineEndings("\n").Trim() is { Length: > 0 } t
+        ? $"{t.Length}:{Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(t)))}" : null;
     public void Replied(string? text = null)
     {
         if (ResponseTurn is null || ResponseTurn != TurnId || ReplyIds?.Count >= 256 || ResponseId is not null && ReplyIds?.Contains(ResponseId) == true) { return; }
         var joined = ReplyIds is [.., _] && !ToolsSince;
-        ReplyEnds = ReplyEnds?.Count == ReplyIds?.Count ? [.. (ReplyEnds ?? []).SkipLast(joined ? 1 : 0), EndOf(text)] : null;
+        ReplyPrints = ReplyPrints?.Count == ReplyIds?.Count ? [.. (ReplyPrints ?? []).SkipLast(joined ? 1 : 0), joined ? null : PrintOf(text)] : null;
         ReplyIds = joined ? [.. ReplyIds!.SkipLast(1), null] : [.. ReplyIds ?? [], ResponseId];
         ToolsSince = false;
     }
@@ -172,7 +172,7 @@ internal sealed class SessionState
         FirstUserMessage = null;
         CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; TurnStartedAt = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
-        Notice = null; ResponseId = null; ResponseRef = null; ReplyIds = null; ReplyEnds = null;
+        Notice = null; ResponseId = null; ResponseRef = null; ReplyIds = null; ReplyPrints = null;
         MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;

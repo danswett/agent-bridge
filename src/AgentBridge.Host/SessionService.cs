@@ -689,7 +689,7 @@ public sealed partial class SessionService
         // reply once, and the latest with activity's whole words, which the keeper may have only begun. Not when the keeper dropped any.
         // Replies the keeper joins into one have one unnamed place (SessionState.Replied): that one keeps the keeper's name (Q35, #10719).
         if (activity.ReplyIds is { } ids && activity.ResponseTurn == live && named.PartsMore is null or 0
-            && Places(named.Parts.Where(p => p.Kind == HistoryPartKind.Response).ToList(), ids, activity.ReplyEnds) is { } places)
+            && Places(named.Parts.Where(p => p.Kind == HistoryPartKind.Response).ToList(), ids, activity.ReplyPrints) is { } places)
         {
             // As the card's main voice: the main agent's own words when the host skimmed them; a reply it lacks whole is not the live one finished.
             var (n, (whole, cut)) = (0, activity.Source?.Response is null && activity.Response is not null ? (activity.Response, activity.ResponseTruncated) : (activity.Own?.Response, activity.Own?.ResponseTruncated));
@@ -699,14 +699,17 @@ public sealed partial class SessionService
         return [.. turns.Take(turns.Count - 1), named];
 
         // Which of the main agent's replies each keeper reply is (-1: none), or null when that is not known. By place; but a keeper turn can
-        // also hold a delegate's words, as the runtime streams them as the session's (S59): then by how each of the main agent's ends, in order.
-        static int[]? Places(List<HistoryPart> replies, IReadOnlyList<string?> ids, IReadOnlyList<string?>? ends)
+        // also hold a delegate's words, as the runtime streams them as the session's (S59): then, in order, only a reply of exactly the main
+        // agent's whole words (its length and SHA-256), never one that merely ends as it does (Q42 on #10793). A place the keeper joined,
+        // which keeps the keeper's name anyway, is not looked for; every other must be found.
+        static int[]? Places(List<HistoryPart> replies, IReadOnlyList<string?> ids, IReadOnlyList<string?>? prints)
         {
             if (replies.Count <= ids.Count) { return [.. Enumerable.Range(0, replies.Count)]; }
-            if (ends is null || ends.Count != ids.Count) { return null; }
+            if (prints is null || prints.Count != ids.Count) { return null; }
+            var wanted = Enumerable.Range(0, ids.Count).Where(i => prints[i] is not null).ToList();
             var k = 0;
-            var places = replies.Select(p => k < ends.Count && ends[k] is { } end && Plain(p.Text ?? "").EndsWith(end, StringComparison.Ordinal) ? k++ : -1).ToArray();
-            return k == ids.Count ? places : null;
+            var places = replies.Select(p => k < wanted.Count && AgentBridge.Host.Core.Parsing.SessionState.PrintOf(p.Text) == prints[wanted[k]] ? wanted[k++] : -1).ToArray();
+            return k == wanted.Count ? places : null;
         }
     }
 

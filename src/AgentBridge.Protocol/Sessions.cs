@@ -586,9 +586,9 @@ public sealed record Activity
     // The ids of the main agent's replies in Turn, in order (SessionState.ReplyIds): known only in the host, never sent (Q35 on #10719).
     [JsonIgnore]
     public IReadOnlyList<string?>? ReplyIds { get; init; }
-    // How each of ReplyIds' replies ends (SessionState.ReplyEnds): known only in the host, never sent (S59).
+    // Each of ReplyIds' replies as its whole words' length and SHA-256 (SessionState.ReplyPrints): known only in the host, never sent (S59).
     [JsonIgnore]
-    public IReadOnlyList<string?>? ReplyEnds { get; init; }
+    public IReadOnlyList<string?>? ReplyPrints { get; init; }
     // Who wrote UserMessage when it was not the person (#489): a schedule, an agent, or something
     // else that is not someone typing. Absent means the person. Strict: read as absent, a prompt an
     // agent or a schedule sent would be shown as the person's own words.
