@@ -105,11 +105,11 @@ public sealed class HostSwitchTests : IDisposable
         Left();
         var slow = new Slow(Path_);
         var back = Host("new", store: slow);
-        var seen = new List<string>();
-        back.Changed = () => { lock (seen) { seen.Add(back.View!.Entry.Cause); } };
+        var (seen, told) = (new List<string>(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        back.Changed = () => { lock (seen) { seen.Add(back.View!.Entry.Cause); } told.TrySetResult(); };
         back.Mark(SwitchRecord.Pipe);
         back.Mark(SwitchRecord.Stores, 5);
-        while (true) { lock (seen) { if (seen.Count > 0) { break; } } await Task.Delay(5); }
+        await told.Task.WaitAsync(Prompt);   // the first notice; a missing one fails here, never hangs the run
 
         slow.Release.Set();
         await back.Flushed.WaitAsync(Prompt);
@@ -142,7 +142,9 @@ public sealed class HostSwitchTests : IDisposable
     {
         readonly ManualResetEventSlim release = new();
         public int Waiting;
-        T Wait<T>(T value) { Interlocked.Increment(ref Waiting); release.Wait(); return value; }
+        // Set as the first call enters the store: the record's queue has reached it.
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        T Wait<T>(T value) { Interlocked.Increment(ref Waiting); Entered.TrySetResult(); release.Wait(); return value; }
         public SwitchEntry? Read() => Wait<SwitchEntry?>(null);
         public bool Write(SwitchEntry entry) => Wait(true);
         public bool Append(SwitchEntry entry) => Wait(true);
@@ -153,19 +155,19 @@ public sealed class HostSwitchTests : IDisposable
     public async Task A_store_that_never_answers_delays_no_mark_and_no_log_line_and_one_that_fails_is_said_once()
     {
         var said = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var relay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using (var stuck = new Stuck())
         {
             var host = await Task.Run(() =>
             {
-                var h = Host("new", store: stuck, log: said.Enqueue);
+                var h = Host("new", store: stuck, log: l => { said.Enqueue(l); if (l.StartsWith("switch: phase relay", StringComparison.Ordinal)) { relay.TrySetResult(); } });
                 h.Mark(SwitchRecord.Pipe);
                 h.Mark(SwitchRecord.Stores, 2);
                 h.Mark(SwitchRecord.Relay);
                 return h;
             }).WaitAsync(Prompt);
             Assert.True(host.View is { Entry.Sessions: 2 });
-            using var patience = new CancellationTokenSource(Prompt);
-            while (!said.Any(l => l.StartsWith("switch: phase relay", StringComparison.Ordinal)) || Volatile.Read(ref stuck.Waiting) == 0) { await Task.Delay(5, patience.Token); }
+            await Task.WhenAll(relay.Task, stuck.Entered.Task).WaitAsync(Prompt);   // the relay's line logged, and the read under way
             Assert.Equal(1, Volatile.Read(ref stuck.Waiting));   // the record's queue is one call deep, still at the read
         }
 
