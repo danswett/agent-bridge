@@ -225,6 +225,24 @@ public static class SlotLayout
         return JsonDocument.Parse(WithoutBom(bytes), new() { AllowDuplicateProperties = false, MaxDepth = 8 });
     }
 
+    // The pointer's target for slots/<name>, which a launch's Recall requires a kept verification's Target to equal
+    // (#10783); null when there is no pointer a launcher would load, or it does not name that folder. A pointer that is
+    // there and cannot be read now (held open, denied) throws: that is not knowing, and is no reason to drop anything.
+    internal static JsonElement? PointerTarget(string root, string name)
+    {
+        try
+        {
+            var pointer = Path.Combine(root, "active-slot.json");
+            NoLinksBelow(root, pointer);
+            Updates.InstallStateFile.BeforeOpen.Value?.Invoke(pointer);
+            using var document = Read(pointer);
+            return PointerShape(document.RootElement) && ((string[])["Current", "Previous"]).Select(k => document.RootElement.TryGetProperty(k, out var t) ? t : default)
+                .FirstOrDefault(t => t.ValueKind == JsonValueKind.Object && string.Equals(SlotName(t), name, StringComparison.OrdinalIgnoreCase)) is { ValueKind: JsonValueKind.Object } target
+                ? target.Clone() : null;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
+    }
+
     // What SlotPointer.LoadState (with CheckReference) accepts, and no more: exactly Current, Previous and Generation
     // (> 0), each target exactly {Slot, Package}, each Slot exactly {RelativePath, Version, Digest, ManifestIdentity}, and
     // its folder slots/<safe name>. Whether the name binds the version and digest is not part of it (the launcher loads
@@ -245,7 +263,7 @@ public static class SlotLayout
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     // The <name> of a target SlotPointer.CheckReference accepts, its Slot.RelativePath exactly slots/<name>; null otherwise.
-    static string? SlotName(JsonElement target)
+    internal static string? SlotName(JsonElement target)
     {
         if (!Only(target, "Slot", "Package") || !target.TryGetProperty("Slot", out var slot)
             || !Only(slot, "RelativePath", "Version", "Digest", "ManifestIdentity") || Text(slot, "ManifestIdentity") is null
@@ -259,7 +277,7 @@ public static class SlotLayout
 
     // Whether a target SlotName accepts has its folder named <version>-<sha256>, as SlotPreparation names it. For a SHA1
     // target that SHA256 is the package's, which the pointer does not carry, so the name binds only the version.
-    static bool Bound(JsonElement target, string name)
+    internal static bool Bound(JsonElement target, string name)
     {
         var slot = target.GetProperty("Slot");
         var version = Text(slot, "Version")!;
@@ -338,7 +356,7 @@ public static class SlotLayout
     }
 
     // SlotPayloadRules.SafeRelative: '/'-separated segments, each one Safe.
-    static bool SafeRelative(string path) => path.Length > 0 && path.Split('/').All(Safe);
+    internal static bool SafeRelative(string path) => path.Length > 0 && path.Split('/').All(Safe);
 
     // LoadState and Recall parse from a stream, which skips a UTF-8 byte order mark; so does this.
     static ReadOnlyMemory<byte> WithoutBom(byte[] bytes) =>

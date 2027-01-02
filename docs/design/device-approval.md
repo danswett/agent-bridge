@@ -1974,7 +1974,7 @@ Owner decision 7 was whether Forget on a host becomes Remove:
 ### 9.4 Remote update (#161)
 
 Install and Check from a device need a person command with the host's nonce. The machine's own
-Settings and the HA connector's Install button are local paths and are unaffected.
+Settings is a local path and is unaffected (the HA connector's Install button is removed, #8411).
 
 ### 9.5 HA connector
 

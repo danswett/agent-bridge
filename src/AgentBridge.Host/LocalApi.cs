@@ -9,7 +9,7 @@ namespace AgentBridge.Host;
 public static class LocalApi
 {
     // Management ops that only read.
-    static readonly HashSet<string> Reads = [HostOps.Status, HostOps.Subscribe, HostOps.RosterStats];
+    static readonly HashSet<string> Reads = [HostOps.Status, HostOps.Subscribe, HostOps.RosterStats, AgentBridge.Local.Updates.HostUpdateOps.Proof];
 
     // Session ops that act as the person.
     static readonly HashSet<string> Acts =
@@ -44,10 +44,12 @@ public static class LocalApi
             AuditScriptAction(credentials?.ScriptPrincipal(channel), op, "refused", audit, e.Message);
             throw;
         }
-        // The update observer may ask for a switch's restart (bound by the host to the pending transaction) and nothing
-        // else, reads included. A launch keeps its own audited refusal below; a handler built without a guard classifies no one.
+        // The update observer may ask for a switch's restart (bound by the host to the pending transaction) and read the
+        // host's proof of its start (#8403), and nothing else, other reads included. A launch keeps its own audited refusal
+        // below; a handler built without a guard classifies no one.
         ICallerGuard? guard = callers;
-        if (op != LaunchProtocol.Launch && !(op == HostOps.Restart && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out _))
+        if (op != LaunchProtocol.Launch && op != AgentBridge.Local.Updates.HostUpdateOps.Proof
+            && !(op == HostOps.Restart && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out _))
             && guard?.Classify(channel) is { Kind: CallerKind.UpdateObserver } observer)
         {
             throw Refuse(op, observer, "the update observer may only restart the host for a switch", log);
