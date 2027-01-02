@@ -89,6 +89,61 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal((SwitchResult.Switched, (TimeSpan?)TimeSpan.Zero, TimeSpan.Zero), (outcome.Result, outcome.HostAway, machine.Elapsed));
     }
 
+    // #8398: the switch's record is taken at the instants HostAway is timed from, so the two never disagree.
+    [Fact]
+    public void The_switch_measures_itself_from_the_same_instants_as_its_host_away_and_its_hand_over()
+    {
+        var old = machine.Run(P, N);
+        machine.OnAsk = (host, _) => { host.ExitsAt = machine.Time.GetUtcNow() + 0.4 * Second; return Task.CompletedTask; };
+        machine.ProofOf["0.1.5"] = After(0.7 * Second);
+
+        var outcome = Switch(old);
+
+        var measured = outcome.Measured!;
+        Assert.Equal(("update", "supervisor", "0.1.4", "0.1.5", "slot", "switched"), (measured.Cause, measured.By, measured.From, measured.To, measured.Layout, measured.Result));
+        Assert.Equal([SwitchRecord.Asked, SwitchRecord.Exited, SwitchRecord.Started, SwitchRecord.Proved], measured.Marks.Keys);
+        Assert.Equal(outcome.HostAway, SwitchRecord.Summarize(measured).Away);
+        Assert.Equal(0.4 * Second, SwitchRecord.Between(measured, SwitchRecord.Asked, SwitchRecord.Exited));
+        Assert.StartsWith("switch: host away 0.7 s (hand-over 0.4 of 3:", SwitchRecord.Summarize(measured).Line);
+    }
+
+    // d1 = c (#10749): a host that proves itself after 19 s is inside the 20 s proof. The switch stands, and is said to be slow.
+    [Fact]
+    public void A_host_that_proves_itself_after_five_seconds_but_inside_twenty_stays_switched_and_is_reported_slow()
+    {
+        var old = machine.Run(P, N);
+        machine.OnAsk = (host, _) => { host.ExitsAt = machine.Time.GetUtcNow(); return Task.CompletedTask; };
+        machine.ProofOf["0.1.5"] = After(19 * Second);
+
+        var outcome = Switch(old);
+
+        Assert.Equal((SwitchResult.Switched, X, (TimeSpan?)(19 * Second)), (outcome.Result, machine.Record.Current, outcome.HostAway));
+        Assert.Equal("updated to 0.1.5; slow: the host was away 19.0 s (over 5 s)", outcome.Said);
+        Assert.True(SwitchRecord.Summarize(outcome.Measured!).Slow);
+        Assert.Contains($"switch: {outcome.Said}", machine.Log);
+        // Exactly 5 s is not slow: it is the target itself.
+        var quick = new FakeHostProcesses(new(N, Old));
+        var onN = quick.Run(P, N);
+        quick.OnAsk = (host, _) => { host.ExitsAt = quick.Time.GetUtcNow(); return Task.CompletedTask; };
+        quick.ProofOf["0.1.5"] = After(HostSwitcher.AwayTarget);
+        Assert.Equal("updated to 0.1.5", quick.Pump(quick.Switcher().RunAsync(P, quick.Record, X, onN, quick.Verifies)).Said);
+    }
+
+    [Fact]
+    public void A_failed_proof_is_measured_to_the_previous_version_started_again_and_a_switch_that_touched_no_host_is_not_measured()
+    {
+        var old = machine.Run(P, N);
+        machine.ProofOf["0.1.5"] = _ => Task.FromResult<Proof?>(null);
+
+        var outcome = Switch(old);
+
+        Assert.Equal((SwitchResult.Returned, "returned"), (outcome.Result, outcome.Measured!.Result));
+        Assert.Equal(outcome.HostAway, SwitchRecord.Between(outcome.Measured, SwitchRecord.Exited, SwitchRecord.Returned));
+        Assert.StartsWith("switch: host away 20.0 s, failed: the version that worked was started again (hand-over 3.0 of 3:", SwitchRecord.Summarize(outcome.Measured).Line);
+        machine.RecordCannotBeWritten = true;
+        Assert.Null(Switch(machine.AliveNow.Single().Seen).Measured);
+    }
+
     public static TheoryData<string> Asks() => ["answers yes and stays", "answers no", "never answers", "throws", "fails after a while"];
 
     [Theory]
@@ -124,7 +179,8 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
 
         Assert.Equal(20 * Second, HostSwitcher.ProofWithin);
         Assert.Equal(SwitchResult.Switched, outcome.Result);
-        Assert.Equal("updated to 0.1.5", outcome.Said);
+        // d1 = c (#10749): proved late but inside the 20 s, the switch stands and is said to be slow.
+        Assert.StartsWith("updated to 0.1.5; slow: the host was away ", outcome.Said);
         // Pending before anything ran from the folder, then the one write that moves all three names together.
         Assert.Equal(2, machine.Effects.Count(e => e == "write"));
         Assert.Equal(new InstallState(X, N, null, 3, []), machine.Record);
@@ -226,6 +282,8 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal("could not switch to 0.1.5: its host exited before it proved itself. 0.1.4 was started again but exited at once; "
             + "the next look starts it (failed proof 1 of 3)", outcome.Said);
         Assert.Empty(machine.AliveNow);
+        // Nothing came back, so the measurement has no end: no host is not a host back.
+        Assert.Equal(("unfinished", false), (outcome.Measured!.Result, outcome.Measured.Has(SwitchRecord.Returned)));
     }
 
     [Fact]
