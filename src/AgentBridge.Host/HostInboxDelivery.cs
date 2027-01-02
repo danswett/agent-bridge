@@ -97,7 +97,6 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     public Task<AnswerResult> AnswerAsync(AnswerRequest request, string? peer, CancellationToken ct)
     {
         if (readOnly() is { } off) { return Task.FromResult(new AnswerResult(AnswerOutcome.Refused, off)); }
-        if (Leaving?.Invoke() == true) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, HandingOver)); }
         if (account() is not { Length: > 0 } owner) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
         try
         {
@@ -105,6 +104,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             var question = request.ToolCall is { Length: > 0 } call ? CopilotAcpAdapter.PermissionQuestionId(request.Id, call) : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
             if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
+            // After the retained outcome (Copilot on #10794): a retry of an answer taken is told it; only new work is busy.
+            if (Leaving?.Invoke() == true) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, HandingOver)); }
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
             if (OpenQuestion?.Invoke(request.Id, question) is not { } open) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open")); }
             return Task.FromResult(replies.Answer(request, peer, question, open.Epoch, open.Turn));
@@ -139,8 +140,6 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     {
         // Read-only refuses a reply as typed replies are refused; a held first prompt waits for it to lift instead.
         if (readOnly() is { } off) { return new(first ? AnswerOutcome.Busy : AnswerOutcome.Refused, off); }
-        // A held first prompt is new work too: it stays held (busy) rather than start a turn on a host that is leaving.
-        if (Leaving?.Invoke() == true) { return new(AnswerOutcome.Busy, HandingOver); }
         if (string.IsNullOrEmpty(owner)) { return new(AnswerOutcome.Busy, Unavailable); }
         InboxStore? store;
         try { store = inbox.OrCreate(); }
@@ -149,6 +148,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (store is null) { return new(AnswerOutcome.Busy, Unavailable); }
         try
         {
+            // New work, a held first prompt included, is busy on a host that is leaving. Copilot on #10794: a retry of a reply already
+            // taken is told its retained outcome instead, and one that may be held but cannot be matched here is unconfirmed: busy would
+            // tell its sender nothing was sent.
+            if (Leaving?.Invoke() == true) { return LeavingReply(store, owner, request, peer, first ? files : null); }
             // Read before the store finds a request it already took (a replay across an ownership flip): unconfirmed, never a busy its sender
             // vouches nothingSent; only InboxReplies' gate, after that lookup, is a not-owned busy (#10727 review). A held first prompt stays busy
             // for its own retry; a reply behind it is then first-prompt-pending busy, which is vouched, and rightly: that reply reached no store.
@@ -170,6 +173,14 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             log($"inbox: an append for {request.Id} did not complete ({e.GetType().Name})");
             return new(AnswerOutcome.Busy, AppendUnknown);
         }
+    }
+
+    ReplyResult LeavingReply(InboxStore store, string owner, ReplyRequest request, string? peer, IReadOnlyList<InboxPromptFile>? files)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store.Sent(key) is null) { return new(AnswerOutcome.Busy, HandingOver); }
+        // An attachment reply is matched with the files it was staged with, which a retry's staged claim holds: not looked up here.
+        return (request.Attachments is { Count: > 0 } && files is null ? null : new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer, files))
+            ?? new(AnswerOutcome.Unconfirmed, HandingOver);
     }
 
     // A host-admitted turn cancel (InboxReplies.Cancel) for an inbox-owned session, under the same read-only, account and custody checks as a reply.
