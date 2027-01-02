@@ -676,8 +676,13 @@ test('a finger held on the conversation keeps it where it is when a question arr
   await expect(v.locator('.question-slot .question')).not.toBeInViewport();
 });
 
+// These start from a conversation that fits the pane, the demo's two earlier turns included, so it is read to its end without
+// scrolling: since #10512 gave each tool call a row of its own (32 px, 44 px for a coarse pointer) they need more than 900 px.
+// Not an empty history: with no turn drawn the view is never placed, and the first jump to the latest is made under a finger too.
+const FITS = 1000;
+
 test('a response growing with a new question does not bypass a finger holding the conversation', async ({ page }) => {
-  await openDemo(page, { height: 900 });
+  await openDemo(page, { height: FITS });
   await upsert(page, CODEX, { activity: { response: 'Short.', reasoning: null, userMessage: null, currentTool: null }, question: null, updatedAt: later() });
   const v = await open(page, CODEX);
   const scroller = v.locator('.stream-scroll');
@@ -691,7 +696,7 @@ test('a response growing with a new question does not bypass a finger holding th
 });
 
 test('a question that arrives with a longer response is brought into sight below all of it', async ({ page }) => {
-  await openDemo(page, { height: 900 });
+  await openDemo(page, { height: FITS });
   await upsert(page, CODEX, { activity: { response: 'Short.', userMessage: null, reasoning: null, currentTool: null }, question: null, updatedAt: later() });
   const v = await open(page, CODEX);
   const scroller = v.locator('.stream-scroll');
@@ -709,7 +714,7 @@ test('a question that arrives with a longer response is brought into sight below
 });
 
 test('a question that arrives after the response has grown, in an update of its own, is brought into sight: nobody scrolled away from the end', async ({ page }) => {
-  await openDemo(page, { height: 900 });
+  await openDemo(page, { height: FITS });
   await upsert(page, CODEX, { activity: { response: 'Short.', userMessage: null, reasoning: null, currentTool: null }, question: null, updatedAt: later() });
   const v = await open(page, CODEX);
   const scroller = v.locator('.stream-scroll');
