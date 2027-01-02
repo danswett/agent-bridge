@@ -17,9 +17,7 @@ public sealed class ProofReportTests : IDisposable
     readonly List<string> keepers = [];
     bool serving = true, pipe = true, late, probeHolds;
     Action? midLook; // run at the first read of the relay: as a look builds its report, after it decided `final`
-    // How long the pipe probe takes on the fake clock; and, with a store read held, the reads run and those settled (ended or held).
-    TimeSpan probe;
-    int reads, settled;
+    TimeSpan probe; // how long the pipe probe takes on the fake clock
     SessionStopSafetySnapshot? pass = Pass();
     RelayState relay = RelayState.Connecting;
     string? fault, throws;
@@ -41,11 +39,19 @@ public sealed class ProofReportTests : IDisposable
         Headless = id => { if (throws != "keepers") { Hold(); } return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
         KeeperSessions = () => { if (throws == "keepers") { Hold(); throw new IOException("store"); } lock (keepers) { return [.. keepers]; } },
         Relay = () => { (midLook, var run) = (null, midLook); run?.Invoke(); return relay; }, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
-        Off = call => { if (blocked is null) { call(); return; } Interlocked.Increment(ref reads); Task.Run(() => { try { call(); } finally { Interlocked.Increment(ref settled); } }); }, Waiting = wait => waits.Writer.TryWrite(wait),
+        Off = call => { if (blocked is null) { call(); return; } Park(call); }, Waiting = wait => waits.Writer.TryWrite(wait),
     }, m => { lock (logged) { logged.Add(m); } });
 
-    // A read held by the test counts as settled while it is held: the clock then moves on without it.
-    void Hold() { if (blocked is null) { return; } Interlocked.Increment(ref settled); blocked.Wait(); Interlocked.Decrement(ref settled); }
+    // With a read held, Off runs each read on its own thread and returns once it has ended (its answer in, as inline) or
+    // parked at the hold. Pooled reads ended on their own schedule, and a probe's answer could miss its wait (Copilot).
+    [ThreadStatic] static ManualResetEventSlim? parked;
+    static void Park(Action call)
+    {
+        var done = new ManualResetEventSlim();
+        new Thread(() => { parked = done; try { call(); } finally { done.Set(); } }) { IsBackground = true }.Start();
+        Assert.True(done.Wait(TimeSpan.FromSeconds(30)), "a read neither ended nor was held");
+    }
+    void Hold() { if (blocked is null) { return; } parked?.Set(); blocked.Wait(); }
 
     // Each wait the report is about to make on the clock, and how long: the clock moves only once the report waits on it.
     readonly System.Threading.Channels.Channel<TimeSpan> waits = System.Threading.Channels.Channel.CreateUnbounded<TimeSpan>();
@@ -63,8 +69,6 @@ public sealed class ProofReportTests : IDisposable
             if (await Task.WhenAny(running, next) == running) { break; }
             var wait = await next;
             if (looks == 4) { during?.Invoke(); }
-            // Every read off the look has ended, or is one the test holds, before the clock moves.
-            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref settled) >= Volatile.Read(ref reads), TimeSpan.FromSeconds(30)), "a read neither ended nor was held");
             time.Advance(wait);
         }
         await running.WaitAsync(TimeSpan.FromSeconds(30));
@@ -122,35 +126,25 @@ public sealed class ProofReportTests : IDisposable
         pass = Pass();
         keepers.Add("headless-9");
         var report = Report();
-
         await RunAsync(report);
-
         Assert.True(report.Now() is { Final: true, Keepers: 1 });
     }
 
-    // Copilot on #10780: no wait runs past what is left of the 20 s, so a probe that takes a moment cannot push the final report later.
-    // Copilot on #10780: the 20 s can run out between deciding `final` and the wait after it; a negative wait threw there.
-    [Fact]
-    public async Task A_deadline_that_passes_during_a_look_still_ends_in_a_final_report()
+    // Copilot on #10780: no wait runs past what is left of the 20 s (a probe that took a moment once pushed the final report
+    // later), and the 20 s running out between deciding `final` and that wait (a negative wait threw there) still ends final.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_final_report_is_said_at_20_s_however_the_budget_runs_out(bool midLookRunsOut)
     {
         pass = Pass(("headless-1", 300));
         headless.Add("headless-1");
-        midLook = () => time.Advance(ProofReport.Within + TimeSpan.FromSeconds(1));
+        if (midLookRunsOut) { midLook = () => time.Advance(ProofReport.Within + TimeSpan.FromSeconds(1)); } else { probe = TimeSpan.FromMilliseconds(100); }
         var report = Report();
-        await RunAsync(report);
+        var took = await RunAsync(report);
         Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving);
+        Assert.True(midLookRunsOut || took == ProofReport.Within, $"final after {took}");
     }
-
-    [Fact]
-    public async Task A_probe_that_takes_a_moment_does_not_push_the_final_report_past_20_s()
-    {
-        pass = Pass(("headless-1", 300));
-        headless.Add("headless-1");
-        probe = TimeSpan.FromMilliseconds(100);
-
-        Assert.Equal(ProofReport.Within, await RunAsync(Report()));
-    }
-
     [Fact]
     public async Task A_headless_session_whose_keeper_is_not_back_is_named_and_does_not_fail_the_proof()
     {
