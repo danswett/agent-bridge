@@ -47,9 +47,14 @@ public static partial class InstallStateFile
 
     // Beside the record, one per profile (each profile has its own host). Null for a name no profile folder may have, and
     // for a root that is not a whole path: a relative one would land wherever this process happens to run.
-    public static string? ProofPath(string root, string profile)
+    public static string? ProofPath(string root, string profile) => Beside(root, $"host-proof.{profile}.json", profile);
+
+    // The profile's measured switch (#8398, SwitchRecord), held to the same names and root as its proof.
+    public static string? SwitchPath(string root, string profile) => Beside(root, $"host-switch.{profile}.json", profile);
+
+    static string? Beside(string root, string name, string profile)
     {
-        try { return ProfileFolders.IsValidProfile(profile) && Path.IsPathFullyQualified(root) ? Path.Combine(Path.GetFullPath(root), $"host-proof.{profile}.json") : null; }
+        try { return ProfileFolders.IsValidProfile(profile) && Path.IsPathFullyQualified(root) ? Path.Combine(Path.GetFullPath(root), name) : null; }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
     }
 
@@ -57,15 +62,24 @@ public static partial class InstallStateFile
     // it was not written; nothing is thrown, because nothing the host does may depend on this file.
     public static bool WriteProof(string root, HostProof proof)
     {
+        byte[] bytes;
+        // Capped as a read caps it, so entries a reader would discard cannot push a serving host past Limit.
+        try { bytes = JsonSerializer.SerializeToUtf8Bytes(proof with { Unresolved = [.. proof.Unresolved.Take(HostProof.MostUnresolved)] }, ProtocolJson.Options); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException) { return false; }
+        return ProofPath(root, proof.Profile) is { } path && bytes.Length <= Limit && Replace(path, bytes);
+    }
+
+    // Whole or not at all: the bytes go to a new file of their own name beside the path, then one rename over it, so a
+    // reader sees the old file or the new one. False when it was not replaced; never throws.
+    internal static bool Replace(string path, byte[] bytes)
+    {
         string? staging = null;
         try
         {
-            if (ProofPath(root, proof.Profile) is not { } path || Linked(path)) { return false; }
-            // A name of its own, made new: nothing left at a predictable name (a link, say) can redirect the write.
+            if (Linked(path)) { return false; }
+            // A name of its own, made new: nothing left at a predictable name (a link, say) can redirect the write, and
+            // two writes at once never share one.
             staging = $"{path}.{Guid.NewGuid():N}.tmp";
-            // Capped as a read caps it, so entries a reader would discard cannot push a serving host past Limit.
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(proof with { Unresolved = [.. proof.Unresolved.Take(HostProof.MostUnresolved)] }, ProtocolJson.Options);
-            if (bytes.Length > Limit) { return false; }
             using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { file.Write(bytes); }
             File.Move(staging, path, overwrite: true);
             return true;
