@@ -41,14 +41,15 @@ public static class HostConfigFile
         return clean.TrimEnd();
     }
 
-    // Sets permissions.remoteApproval and phoneSignIn, launch.remoteFolderTrust(Devices), devBox.keepAwake and name (an
+    // Sets permissions.remoteApproval and phoneSignIn, launch.remoteFolderTrust(Devices) and copilotAuth, devBox.keepAwake and name (an
     // empty name removes it). A file that is not valid JSON is left alone and the change refused, rather than
     // replaced by one that has lost whatever the person meant it to say. check, if given, sees the
     // text about to be written and throws to refuse it, leaving the file as it was.
     public static void Patch(string folder, bool? remoteApproval, string? name, bool? remoteFolderTrust = null, IReadOnlyList<string>? remoteFolderTrustDevices = null,
         bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null, string? agentMessagingScope = null,
-        FleetRoleLaunchPolicy? fleetRoleLaunch = null, JsonNode? fleetRoles = null, Action<string?>? remoteSetOwnAccount = null)
+        FleetRoleLaunchPolicy? fleetRoleLaunch = null, JsonNode? fleetRoles = null, Action<string?>? remoteSetOwnAccount = null, string? copilotAuth = null)
     {
+        if (copilotAuth is not (null or "auto" or "pat" or "cli")) { throw new ArgumentException("launch.copilotAuth must be auto, pat or cli"); }
         if (fleetLaunchRule is not (null or "on" or "off")) { throw new ArgumentException("fleetNames.launchRule must be on or off"); }
         if (agentMessagingScope is not (null or "same-person" or "off")) { throw new ArgumentException("agentMessaging.scope must be same-person or off"); }
         using var held = Lock(folder);
@@ -83,7 +84,7 @@ public static class HostConfigFile
             if (remoteApproval is { } approve) { permissions["remoteApproval"] = approve; }
             if (phoneSignIn is { } phone) { permissions["phoneSignIn"] = phone; }
         }
-        if (remoteFolderTrust is not null || remoteFolderTrustDevices is not null)
+        if (remoteFolderTrust is not null || remoteFolderTrustDevices is not null || copilotAuth is not null)
         {
             if (root["launch"] is not JsonObject launch)
             {
@@ -92,6 +93,12 @@ public static class HostConfigFile
             }
             if (remoteFolderTrust is { } trust) { launch["remoteFolderTrust"] = trust; }
             if (remoteFolderTrustDevices is { } devices) { launch["remoteFolderTrustDevices"] = new JsonArray([.. devices.Select(d => (JsonNode)JsonValue.Create(d))]); }
+            // #8887 review: a broken saved choice is refused, not overwritten by the one being made.
+            if (copilotAuth is not null && launch.TryGetPropertyValue("copilotAuth", out var was) && !(was is JsonValue wv && wv.TryGetValue<string>(out var ws) && ws is "auto" or "pat" or "cli"))
+            {
+                throw new InvalidOperationException($"launch.copilotAuth in {path} is not auto, pat or cli; fix it by hand first");
+            }
+            if (copilotAuth is not null) { launch["copilotAuth"] = copilotAuth; }
         }
         if (devBoxKeepAwake is { } keepAwake)
         {

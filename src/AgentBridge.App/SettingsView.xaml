@@ -318,6 +318,19 @@
                     Style="{StaticResource AbSecondaryText}"
                     TextWrapping="Wrap"
                     Text="New sessions can receive an allowed, unique fleet name. Applies immediately; existing names and trust stay unchanged." />
+                <ComboBox
+                    Header="Account for Copilot sessions"
+                    AutomationProperties.AutomationId="CopilotAuth"
+                    IsEnabled="{x:Bind ViewModel.CanChangeCopilotAuth, Mode=OneWay}"
+                    SelectedIndex="{x:Bind ViewModel.CopilotAuthIndex, Mode=TwoWay}">
+                    <x:String>The token (COPILOT_GITHUB_TOKEN) when set, else the signed-in Copilot CLI</x:String>
+                    <x:String>The token only</x:String>
+                    <x:String>The signed-in Copilot CLI only</x:String>
+                </ComboBox>
+                <TextBlock
+                    Style="{StaticResource AbSecondaryText}"
+                    TextWrapping="Wrap"
+                    Text="Either way, a session only starts on the account this machine is set to use. Applies after the host restarts." />
                 <ToggleSwitch
                     Header="Let my agents message each other across my machines"
                     AutomationProperties.AutomationId="AgentMessagingScope"
