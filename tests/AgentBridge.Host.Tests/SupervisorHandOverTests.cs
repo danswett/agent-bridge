@@ -116,8 +116,8 @@ public sealed class SupervisorHandOverTests
         time.Advance(TimeSpan.FromMilliseconds(1000));
 
         var again = handOver.Accept();
-        await handOver.LeaveAsync();
-        await handOver.LeaveAsync();
+        await handOver.LeaveAsync(); // the head start's was the first
+        await stopped.Task.WaitAsync(Patience);
 
         Assert.Equal(new HandOverResult(true, 1500), again);
         Assert.Equal(1, Volatile.Read(ref stops));
