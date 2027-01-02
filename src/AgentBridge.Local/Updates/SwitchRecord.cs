@@ -91,7 +91,7 @@ public static class SwitchRecord
 
     // Within one process on its monotonic clock, across two by wall clock. A damaged record's marks can overflow: no
     // measurement, never a throw or a wrapped time.
-    static TimeSpan? Signed(SwitchMark from, SwitchMark to)
+    internal static TimeSpan? Signed(SwitchMark from, SwitchMark to)
     {
         try { return from.Run is not null && from.Run == to.Run && from.Mono is { } m0 && to.Mono is { } m1 ? TimeSpan.FromMilliseconds(checked(m1 - m0)) : to.At - from.At; }
         catch (Exception e) when (e is OverflowException or ArgumentOutOfRangeException) { return null; }
@@ -102,6 +102,15 @@ public static class SwitchRecord
     // first still has a time on the wall clock alone (#9221 item 1). Null while either is missing.
     public static string? Back(SwitchEntry e) => e.Has(Proved) ? Proved
         : e.Marks.TryGetValue(Pipe, out var pipe) && e.Marks.TryGetValue(Stores, out var stores) && Signed(pipe, stores) is { } order ? order >= TimeSpan.Zero ? Stores : Pipe : null;
+
+    // A departure nobody has come back from yet, as it was recorded: also one whose next host started and never got as
+    // far as serving (stopped while starting, crashed, killed), which must not restart the clock. Back is Back's, the
+    // one readiness test everywhere (#9293 item 5). Null otherwise.
+    public static SwitchEntry? Unfinished(SwitchEntry? e) => e is null || !e.Has(Closed) || Back(e) is not null ? null : e with
+    {
+        To = null, Layout = null, Arch = null, Result = null, Keepers = null, Sessions = null,
+        Marks = e.Marks.Where(m => m.Key is Asked or Closed or Exited).ToDictionary(m => m.Key, m => m.Value),
+    };
 
     public static SwitchSummary Summarize(SwitchEntry e)
     {
