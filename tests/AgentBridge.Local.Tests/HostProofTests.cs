@@ -133,12 +133,11 @@ public sealed class HostProofTests : IDisposable
         Assert.True(InstallStateFile.WriteProof(root, Said()));
 
         Assert.NotNull(InstallStateFile.ReadProof(root, Seen()));
-        // The same start read again, rounded differently: within the slack.
-        Assert.NotNull(InstallStateFile.ReadProof(root, Seen(started: Start + HostStart.Slack.Ticks)));
-        Assert.NotNull(InstallStateFile.ReadProof(root, Seen(started: Start - HostStart.Slack.Ticks)));
-        // Another process, or the pid reused by a later one.
+        // Another process, or the pid reused by a later one, however soon after (even inside the same second).
         Assert.Null(InstallStateFile.ReadProof(root, Seen(pid: 4121)));
-        Assert.Null(InstallStateFile.ReadProof(root, Seen(started: Start + HostStart.Slack.Ticks + 1)));
+        Assert.Null(InstallStateFile.ReadProof(root, Seen(started: Start + 1)));
+        Assert.Null(InstallStateFile.ReadProof(root, Seen(started: Start - 1)));
+        Assert.Null(InstallStateFile.ReadProof(root, Seen(started: Start + TimeSpan.FromMilliseconds(500).Ticks)));
         Assert.Null(InstallStateFile.ReadProof(root, Seen(started: 0)));
 
         Assert.True(InstallStateFile.WriteProof(root, Said() with { Started = 0 }));
@@ -153,7 +152,8 @@ public sealed class HostProofTests : IDisposable
     {
         Assert.True(Said().Names(Seen()));
         Assert.False(Said().Names(Seen(pid: 4121)));
-        Assert.False(Said().Names(Seen(started: Start + HostStart.Slack.Ticks + 1)));
+        Assert.False(Said().Names(Seen(started: Start + 1)));
+        Assert.False(Said().Names(Seen(started: Start + TimeSpan.FromMilliseconds(500).Ticks)));
         Assert.False((Said() with { Pid = 0 }).Names(Seen(pid: 0)));
     }
 

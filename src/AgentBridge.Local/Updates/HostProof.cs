@@ -28,15 +28,15 @@ public sealed record HostProof(string Version, string? Folder, string Profile, i
 }
 
 // A process's start as HostProof.Started and HostSeen.Started hold it, defined here once: the UTC DateTime ticks of
-// Process.StartTime. Two readings of one start can differ by clock rounding, so they are the same within Slack.
+// Process.StartTime. Both sides read the same kernel creation time, so they must be equal to the tick, as the app's
+// own update checks (HostManager, UpdateObserver) compare them: any slack would let a reused pid started inside it
+// take an earlier host's proof (#10779 review).
 public static class HostStart
 {
-    public static readonly TimeSpan Slack = TimeSpan.FromSeconds(1);
-
     public static long Of(DateTime start) => start.ToUniversalTime().Ticks;
 
     // Zero or less is no start at all (a host that has not read its own yet), and never matches.
-    public static bool Same(long a, long b) => a > 0 && b > 0 && Math.Abs(a - b) <= Slack.Ticks;
+    public static bool Same(long a, long b) => a > 0 && a == b;
 }
 
 public static partial class InstallStateFile
