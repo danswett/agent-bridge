@@ -65,6 +65,16 @@ internal sealed partial class DeliveryLaneScheduler
             return Task.FromResult<string?>(recorded is not null && seen is null ? ReplyResult.ResumeWatching : null);
         };
     }
+    // #6258: the deferral reason of a watch on a send the agent queued natively and has not taken yet.
+    const string QueuedUntaken = "queued-untaken";
+    // #6258: a native-queued send's watch: delivered on the take of its own request id, watching until then, ended by a false or a failed read.
+    static Func<Task<string?>> Taking(Func<bool?> taken) => () =>
+    {
+        bool? seen;
+        try { seen = taken(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { seen = false; }
+        return Task.FromResult<string?>(seen switch { true => ReplyResult.ResumeDelivered, null => ReplyResult.ResumeWatching, false => null });
+    };
     async Task<LaneResult> ResumeParkedAsync(string session)
     {
         using var admission = gate.TryEnterDelivery();

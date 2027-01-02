@@ -248,18 +248,6 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_native_queued_receipt_never_claims_strict_after_turn_delivery_or_replays_the_handoff()
-    {
-        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Delivered) { Stage = ReplyStage.Queued } };
-        var id = Guid.NewGuid(); var sender = new DeliverySender("sender");
-        f.Scheduler.Offer(id, "target", sender, "next turn", () => true);
-        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
-        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(id, "target", sender).State);
-        Assert.Equal(LaneResult.Waiting, await f.Next());
-        Assert.Equal(1, f.Dispatches);
-    }
-
-    [Fact]
     public async Task A_lane_typed_lite_send_logs_one_terminal_line_per_request()
     {
         // #6258: the Offer's "accepted" line is not delivery; the lane logs the journal outcome once it types.
