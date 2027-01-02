@@ -36,10 +36,18 @@ internal sealed class SessionState
     // Whether the main agent asked for tools since its latest reply. A keeper joins a reply said straight after another into one part,
     // which neither id names: the two have one place, unnamed (Q35, #10719).
     public bool ToolsSince;
-    public void Replied()
+    // Each place in ReplyIds' reply, as its whole words' length and SHA-256 (null for a place the keeper joins): a keeper turn can also hold a
+    // delegate's words, which the host then tells from the main agent's by these (S59; whole words, never an ending, Q42 on #10793). Both
+    // sides are the words as the keeper keeps a completed reply: its end, within HistoryLimits.Response (KeeperTranscript.Finish).
+    public IReadOnlyList<string?>? ReplyPrints;
+    public static string? PrintOf(string? text) => Limits.KeepEnd(text, HistoryLimits.Response).Text?.ReplaceLineEndings("\n").Trim() is { Length: > 0 } t
+        ? $"{t.Length}:{Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(t)))}" : null;
+    public void Replied(string? text = null)
     {
         if (ResponseTurn is null || ResponseTurn != TurnId || ReplyIds?.Count >= 256 || ResponseId is not null && ReplyIds?.Contains(ResponseId) == true) { return; }
-        ReplyIds = ReplyIds is [.., _] && !ToolsSince ? [.. ReplyIds.SkipLast(1), null] : [.. ReplyIds ?? [], ResponseId];
+        var joined = ReplyIds is [.., _] && !ToolsSince;
+        ReplyPrints = ReplyPrints?.Count == ReplyIds?.Count ? [.. (ReplyPrints ?? []).SkipLast(joined ? 1 : 0), joined ? null : PrintOf(text)] : null;
+        ReplyIds = joined ? [.. ReplyIds!.SkipLast(1), null] : [.. ReplyIds ?? [], ResponseId];
         ToolsSince = false;
     }
     // activity.responseRef (#4245): which reply the latest one is, kept when ResponseId is lost.
@@ -165,7 +173,7 @@ internal sealed class SessionState
         FirstUserMessage = null;
         CustomTitle = null; AgentTitle = null; UserMessage = null; UserMessageFrom = null; UserMessageLabel = null; UserMessageKey = null; TurnId = null; TurnStartedAt = null; ResponseTurn = null; Response = null; Reasoning = null; Model = null; Effort = null; Context = null;
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
-        Notice = null; ResponseId = null; ResponseRef = null; ReplyIds = null;
+        Notice = null; ResponseId = null; ResponseRef = null; ReplyIds = null; ReplyPrints = null;
         MainText = null;
         Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;

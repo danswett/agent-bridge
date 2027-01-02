@@ -153,6 +153,19 @@ public sealed class ReconcileTests
         Assert.Equal(State(X), Reconcile.Returned(State(X)));
     }
 
+    // #10782: a record holds 32 owed proofs, so the repair of a 33rd profile's missing host could never be written, and the
+    // profiles owing them, listed after it, were never reached. With the record full, an owed proof is read first.
+    [Fact]
+    public void With_the_record_full_of_owed_proofs_an_owed_profile_is_proved_before_a_missing_host_is_repaired()
+    {
+        string[] owed = [.. Enumerable.Range(1, InstallStateFile.MostOwedProofs).Select(i => $"owed{i:D2}")];
+        HostSeen[] hosts = [.. owed.Select((p, i) => On(N, p, 100 + i))];
+        var full = State(N) with { Unproven = owed };
+        Assert.Equal(new Step.Switch(owed[0], N, hosts[0]), Reconcile.Next(See(full, hosts: hosts, profiles: ["missing", .. owed])));
+        // With room for one more, the host that is down still comes first.
+        Assert.Equal(new Step.Switch("missing", N, null), Reconcile.Next(See(full with { Unproven = owed[1..] }, hosts: hosts, profiles: ["missing", .. owed])));
+    }
+
     [Fact]
     public void A_host_is_found_by_its_profile_name_as_the_platform_compares_it()
     {
