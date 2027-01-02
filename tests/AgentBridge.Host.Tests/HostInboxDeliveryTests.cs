@@ -37,6 +37,45 @@ public sealed class HostInboxDeliveryTests : IDisposable
 
     static ReplyRequest Reply(string session = "s1") => new() { Id = session, Request = Guid.NewGuid().ToString(), Text = "next" };
 
+    // Copilot on #8507: a host that accepted a supervisor's hand-over (#8403) takes no new inbox work. A reply or an answer is busy, so its
+    // sender retries it to the next host, and nothing is appended or woken; the keepers go on with the turns they already hold.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_host_handing_over_takes_no_new_reply_or_answer()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        delivery.Leaving = () => true;
+        var answer = new AnswerRequest { Id = "s1", Question = "toolu_9", Request = Guid.NewGuid().ToString(), Fields = new Dictionary<string, System.Text.Json.JsonElement>() };
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), await delivery.ReplyAsync(Reply(), "phone", default));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), await delivery.AnswerAsync(answer, "phone", default));
+        Assert.Empty(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+    }
+
+    // Copilot on #10794: a retry of a reply this host already took, once it is handing over, is told its retained outcome, never busy, which
+    // its sender would take as nothing sent and send again. Nothing is appended or woken for it, and an owner's retry does not wake a held
+    // session again (Copilot on #10794: PersonWrote is headless.Wake).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_host_handing_over_tells_a_retried_reply_what_became_of_it()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var wrote = new List<string>();
+        delivery.PersonWrote = wrote.Add;
+        var reply = Reply() with { Sender = new DeliverySender("owner", Owner: true) };
+        var first = await delivery.ReplyAsync(reply, "phone", default);
+        Assert.Equal(AnswerOutcome.Queued, first.Outcome);
+        woken.Clear();
+        wrote.Clear();
+        delivery.Leaving = () => true;
+
+        Assert.Equal(first.Outcome, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+        Assert.Empty(wrote);
+    }
+
     // Chief S54: mail to a headless session whose turn is still running (an ACP session takes one prompt per turn) tells its sender it is
     // held behind that turn and for how long, not merely queued; with no open turn it reads as before.
     [WindowsFact("the inbox store is DPAPI-sealed")]
@@ -441,6 +480,21 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal("""{"decision":"approve"}""", System.Text.Encoding.UTF8.GetString(sent.Fields.Payload.Span));
     }
 
+    // Q43 on #10796: a launch already answered Started, so nobody retries its first prompt; a hand-over starting before the prompt is appended
+    // must not leave it busy until the host exits. It is appended, and its keeper is not woken (it drains the inbox on its own timer).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_launchs_first_prompt_is_still_appended_by_a_host_handing_over_without_a_wake()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var launch = Guid.NewGuid();
+        delivery.Hold(launch, "hello", "phone");
+        delivery.Leaving = () => true;
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+    }
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()
