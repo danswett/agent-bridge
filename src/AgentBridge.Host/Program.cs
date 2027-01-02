@@ -576,6 +576,14 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Started at logon there is no console; the app shows the end of this file.
     HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
+    // #8398, dark until update-owner.json names the supervisor: this host's own record of its stop and start (HostSwitch).
+    var switches = AgentBridge.Local.Updates.UpdateOwner.RootOf(AppContext.BaseDirectory) is { } installRoot && AgentBridge.Local.Updates.UpdateOwner.Supervisor(installRoot)
+        && AgentBridge.Local.Updates.InstallStateFile.ProfilePath(installRoot, "host-switch", profile, ".host") is { } switchPath
+        ? new AgentBridge.Local.Updates.HostSwitch(new AgentBridge.Local.Updates.SwitchFile(switchPath), HostVersion(), Log,
+            AgentBridge.Local.Updates.SwitchRecord.LayoutOf(AgentBridge.Local.Updates.InstallStateFile.FolderOf(AppContext.BaseDirectory)))
+        : null;
+    // Disposed after everything declared below and before hostLock: the exit is marked while the profile is still this host's.
+    using var exited = new Released(() => switches?.Exited());
     var pathHealth = PathHealth.Capture();
     if (pathHealth.Warning is { } pathWarning) { Log(pathWarning); }
     using var stop = new CancellationTokenSource();
@@ -610,20 +618,48 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
+    // The measurement is told of a stop only once it is admitted, with its fence held (so a restart waiting behind it is
+    // not its cause, #10806 review), and told again when it is given back.
+    async Task<IDisposable?> MeasuredStop(string by)
+    {
+        if (await PrepareStop() is not { } fence) { return null; }
+        if (switches is null) { return fence; }
+        switches.Asked("stop", by);
+        switches.Held();
+        return new Released(() => { switches.Released(); fence.Dispose(); });
+    }
     // An update's stop suspends the headless keepers (HeadlessLauncher.SuspendForUpdateAsync, #9043): an unattended one only when none is in a
     // turn; a person's press first holds them as their turns end, before the fence (holdTurns, #8864), and never refuses for a turn (OverTurns; an unattended wait refuses past it, Q2). Composed
     // once they exist. Given back (the update not stopping the host after all), those are resumed.
     Func<TimeSpan, bool, CancellationToken, Task<IDisposable>>? holdTurns = null;
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
-    Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, bool overTurns, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
-        turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, overTurns, ct) : null, suspendKeepers, cancellation);
+    // An update's stop is told to the measurement once its fence is held and before the keepers are suspended, so the counts
+    // are what there was; and told again when its lease is given back.
+    async Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, bool overTurns, string by, CancellationToken cancellation)
+    {
+        var told = false;
+        void Tell() { if (!told && switches is not null) { told = true; switches.Asked("update", by); switches.Held(); } }
+        var suspend = suspendKeepers;
+        IDisposable? fence = null;
+        // Refused, or the suspension threw: a stop the measurement was told of is given back, not left as a stale ask (#10806 review).
+        try
+        {
+            fence = await plannedStops.PrepareUpdateStopAsync(turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, overTurns, ct) : null,
+                suspend is null ? null : async (held, ct) => { Tell(); return await suspend(held, ct); }, cancellation);
+        }
+        finally { if (fence is null && told) { switches!.Released(); } }
+        if (fence is null) { return null; }
+        Tell();
+        return switches is null ? fence : new Released(() => { switches.Released(); fence.Dispose(); });
+    }
     // Composed later (the relay's lifecycle); a Ctrl+C before then stops without an announce, as there is no socket to announce on.
     LifecycleCoordinator? consoleLifecycle = null;
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
         var signal = e.SpecialKey == ConsoleSpecialKey.ControlBreak ? ConsoleSignal.ControlBreak : ConsoleSignal.ControlC;
-        _ = ConsoleStop.StopAsync(signal, Volatile.Read(ref consoleLifecycle), PrepareStop, stop.Cancel, Log);
+        _ = ConsoleStop.StopAsync(signal, Volatile.Read(ref consoleLifecycle), switches is null ? PrepareStop : () => MeasuredStop("console"),
+            () => { switches?.Closed(); stop.Cancel(); }, Log);
     };
     // Who drives each session (the purple edge): one record for the host's own clients and the
     // Home Assistant cards, so both show the same.
@@ -1063,10 +1099,13 @@ async Task<int> ServeAsync(HostHandover handover)
     // Why this host would leave for a restart, written for the next one at the point it commits (#1964). Null: nobody said why.
     DiagnosticsRestartCause? restartCause = null;
     var restart = new SettledRestart(usageMonitor is null ? null : (t, ct) => usageMonitor.SettleProbesAsync(t, ct),
-        () => { RestartMarker.Write(identity.Folder, restartCause, TimeProvider.System.GetUtcNow()); handingOver?.Invoke(); handover.Request(); }, stop.Cancel, stop.Token,
+        () => { RestartMarker.Write(identity.Folder, restartCause, TimeProvider.System.GetUtcNow()); handingOver?.Invoke(); handover.Request(); switches?.Closed(); }, stop.Cancel, stop.Token,
         ct => deliveryGate.PrepareStopAsync(TimeSpan.FromSeconds(15), ct), plannedStops.TryCommitRestart, Log);
     void RestartHost(DiagnosticsRestartCause? cause = null)
     {
+        // Unasked: the updater, migrate or rollback (HostControl). A restart waits for a stop's fence, so asked while an
+        // update's stop holds one it is not that update's cause (HostSwitch.Asked).
+        switches?.Asked(cause is null ? "update" : "restart", cause?.ToString().ToLowerInvariant() ?? "app-unasked");
         restartCause = cause;
         var interrupted = plannedStops.RestartToken();
         _ = Task.Run(() => restart.RunAsync(interrupted));
@@ -1424,6 +1463,11 @@ async Task<int> ServeAsync(HostHandover handover)
     var senderOutbox = OperatingSystem.IsWindows() ? new AgentBridge.Host.Lite.LiteSenderOutbox(identity.Folder) { Log = Log } : null;
     // #9847: an idle message archived unsent tells its sender session, by message id.
     if (senderOutbox is not null) { senderOutbox.Archived = item => liteDeliver.SystemNotices?.Notify(item.Sender, "custody-archived:" + item.Request.ToString("N"), $"Message {item.Request:D} to {item.Session} on {item.Peer} was archived unsent after {AgentBridge.Host.Lite.LiteSenderOutbox.IdleFor.TotalDays:0} days; send it again if it still matters."); }
+    // host.status's lastSwitch (#8398): the measured switch this host's start completed, as the last notice left it.
+    SwitchStatus? lastSwitch = null;
+    static SwitchStatus? SwitchStatusOf(AgentBridge.Local.Updates.SwitchView? view) => view is { Entry: var last, Summary: var sum }
+        ? new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout, AgentBridge.Local.Updates.SwitchRecord.Back(last) is { } back ? last.Marks[back].At : null,
+            (long?)sum.Away?.TotalMilliseconds, (long?)sum.Relay?.TotalMilliseconds, last.Keepers, last.KeepersBefore, view.Done, sum.Slow) : null;
     var control = new HostControl(new HostControlOptions
     {
         RosterStats = () => rosterStatsView(),
@@ -1496,10 +1540,11 @@ async Task<int> ServeAsync(HostHandover handover)
             connection?.Cancel();
             wake.Release();
         }),
-        Stop = () => stop.Cancel(),
+        Stop = () => { switches?.Closed(); stop.Cancel(); },
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
-        PrepareStop = PrepareStop,
-        PrepareUpdateStop = PrepareUpdateStop,
+        PrepareStop = switches is null ? PrepareStop : () => MeasuredStop("app"),
+        PrepareUpdateStop = (turnWait, overTurns, cancellation) => PrepareUpdateStop(turnWait, overTurns, "app", cancellation),
+        LastSwitch = () => Volatile.Read(ref lastSwitch),
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
@@ -1509,6 +1554,11 @@ async Task<int> ServeAsync(HostHandover handover)
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
+    if (switches is not null)
+    {
+        // Built on the measurement's notice queue, behind it, so host.status reads one value and computes nothing under its gate.
+        switches.Changed = () => { Volatile.Write(ref lastSwitch, SwitchStatusOf(switches.View)); control.Refresh(); };
+    }
     diagnostics.Bind(() => control.RelayNow, () => agentReadiness.Snapshot, control.StartedAt, RestartMarker.Consume(identity.Folder, TimeProvider.System.GetUtcNow()));
     agentReadiness.Start();
     // A pass, or keep-awake turned on or off, changes what the app's Settings shows.
@@ -1718,7 +1768,7 @@ async Task<int> ServeAsync(HostHandover handover)
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
             // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
-                details: headless.Details, registered: headless.Channels.Registered, forms: () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(identity.Folder))),
+                details: headless.Details, registered: (request, channel, release) => { headless.Channels.Registered(request, channel, release); switches?.Keeper(request); }, forms: () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(identity.Folder))),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
@@ -1737,6 +1787,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Log($"the local API is off, so apps on this machine cannot reach this host: {e.Message}");
     }
     await using var localLifetime = local;
+    if (local is not null) { switches?.Mark(AgentBridge.Local.Updates.SwitchRecord.Pipe); }
     // Stopped from the app while starting, where its Stop might not have reached this through the
     // pipe or the launcher (HostHandover.StoppedFromTheApp, #420): not served at all.
     if (handover.StoppedFromTheApp(identity.Folder))
@@ -1786,6 +1837,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Set before serving: an update pressed at once must know which keepers are the installation's (#9043).
     headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;
     startGate.Serving();
+    // Serving: every store this host opens before it serves is open. With the pipe, a session can receive again.
+    switches?.Mark(AgentBridge.Local.Updates.SwitchRecord.Stores, source.Snapshot().Count);
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
     // #8396: what became of the keepers the last host stopped over for an update, said once in the log and to the account's devices.
@@ -1804,6 +1857,7 @@ async Task<int> ServeAsync(HostHandover handover)
     });
     headless.LinkLost = ResumeAfter;
     holdTurns = async (wait, overTurns, ct) => await headless.HoldTurnsAsync(wait, ct, overTurns);
+    if (switches is not null) { switches.Counts = () => (headless.Channels.Connected().Count, source.Snapshot().Count); }
     suspendKeepers = async (held, ct) =>
     {
         if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }
@@ -1905,6 +1959,7 @@ async Task<int> ServeAsync(HostHandover handover)
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
             control.SetRelay(RelayState.Connected, $"as {relay.Login}");
+            switches?.Mark(AgentBridge.Local.Updates.SwitchRecord.Relay);
             backoff.Reset();
             refusals = 0;
             // security.roster: off reads, verifies and logs once; observe keeps the pinned reader fed, read-only.

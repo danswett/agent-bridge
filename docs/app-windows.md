@@ -1566,7 +1566,14 @@ line per completed switch in `host.log`. A call notes the time and returns; the 
 read and written, and every line logged, on the pool behind the caller, never under the
 measurement's lock. The one wait is the last write before the process ends, 250 ms at
 most; a write still queued after it is dropped, so it never lands over the next host's
-record. Nothing in the product creates a `HostSwitch` yet.
+record. The host creates its `HostSwitch` only where `update-owner.json` names the
+supervisor; elsewhere it measures nothing and nothing changes. There it is told at each
+point of its start and its leaving: the app's, the console's and an update's stops once
+their fence is held (and again when it is given back), a restart's commit, the pipe
+listening, serving, the relay connected and each keeper registering; and `host.status`
+carries the last switch as the optional `lastSwitch` ([local-pipe.md](protocol/local-pipe.md)),
+built behind the measurement's notice so the status reads one value under its lock. The
+measurement adds up to three `host.status` events per start and the 250 ms exit wait.
 
 **A crash.** The launcher writes what it saw as the host's process ended (exit code, and
 whether that is a crash) to a file of its own, `host-switch.<profile>.host.exit.json`, one

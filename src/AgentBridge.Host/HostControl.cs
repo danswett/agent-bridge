@@ -47,6 +47,8 @@ public sealed class HostControlOptions
     public required Action Stop { get; init; }
     public Action? AbandonUsageProbes { get; init; }
     public Action? PrepareReplacement { get; init; }
+    // HostStatus.LastSwitch: the measured switch this host completed (#8398); one value read, nothing computed.
+    public Func<SwitchStatus?>? LastSwitch { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
     // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it; past it a person's press (OverTurns) goes on (#9043), an unattended one is refused until it has refused for turns for an hour (#10714).
@@ -266,6 +268,7 @@ public sealed class HostControl
             McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
+            LastSwitch = options.LastSwitch?.Invoke(),
         };
     }
 
