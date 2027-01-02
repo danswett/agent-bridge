@@ -1519,6 +1519,34 @@ Results retain the operation step, target/observed versions, actual exit/native 
 code when available, offset-bearing observation time and monotonic elapsed time,
 without copying exception messages or inventing holder PID/path evidence.
 
+### Every switch measures itself (#8398)
+
+D8 (#8397) is that an update leaves the host away for no more than 5 s. Until this there
+were three stopwatch cycles from one machine and nothing else, so every switch of a
+profile's host now has a record of its phases. It is a measurement and nothing else:
+nothing reads it to decide anything, and a record that is missing, from another format,
+damaged or over 16 KiB is "no measurement", never an error. Dark: nothing in the product
+writes it yet, and what does will run only where `update-owner.json` names the supervisor.
+
+**Where.** Beside the install record and the host's proof, one per profile:
+`<root>\host-switch.<profile>.json` (the last switch, replaced whole by a rename) and
+`host-switch.<profile>.history.json` (the last 50, oldest first), each dot in the profile's name written as `~` (#10807). A machine with no
+installation (a build folder) has none. (`SwitchRecord` in `AgentBridge.Local/Updates`.)
+
+**The numbers.** *Host away* is the old host gone (`exited`) to the new one serving: the
+supervisor's read of its proof (`proved`), or else the later of its pipe listening and its
+stores open. It is HostSwitcher's `HostAway`, from the same two instants. Before it, the
+*hand-over* (`asked` to `exited`) has its own 3 s budget, and after the start the proof
+has its 20 s (HostSwitcher). A switch whose host is away longer than 5 s but proves itself
+inside the 20 s stays switched and its line says `slow (over 5 s)` (#10749, owner decision
+d1 = c: slowness is never a reason to go back); a failed proof says `failed`. Marks of
+one process are compared on its monotonic clock, marks of two by wall clock, and where that
+clock went back in between the phase reads `?`, never a negative time:
+
+```
+switch: host away 0.7 s (hand-over 0.4 of 3: ask->stop ?, stop->exit ?; exit->start 0.0, start->pipe ?, pipe->stores ?, start->proof 0.7 of 20; relay ?; keepers ?/? by ?; sessions ?/?) 0.1.4 -> 0.1.5 cause=update by=supervisor layout=? arch=?
+```
+
 ### Releases and updates: every merge to main is a pre-release
 
 **Planned change (owner decision, Nov 23, as Eng R8b ruled; proposed, not yet built).** Main is green on build and test only.

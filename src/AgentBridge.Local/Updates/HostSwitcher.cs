@@ -24,6 +24,9 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     public static readonly TimeSpan HandOver = TimeSpan.FromSeconds(3);
     // The new host proves itself within this, or the previous version is started again.
     public static readonly TimeSpan ProofWithin = TimeSpan.FromSeconds(20);
+    // A normal switch leaves the host away no longer than this (#8397, D8). One that proves itself later, inside
+    // ProofWithin, stays switched and is reported as slow: slowness is never a reason to go back (#10749, decision d1 = c).
+    public static readonly TimeSpan AwayTarget = TimeSpan.FromSeconds(5);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(50);
     // Where the two host calls are made: never on the sequence itself, which a call that does not return would hold past
     // both deadlines (#9510, Q35). The tests make them on threads they count, so the fake clock waits for each to land.
