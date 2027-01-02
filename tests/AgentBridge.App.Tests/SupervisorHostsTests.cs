@@ -60,12 +60,15 @@ public sealed class SupervisorHostsTests : IDisposable
         Assert.Equal([new HostSeen("work", 10, Ticks, "1.2.0", v2.Folder), new HostSeen("default", 11, Ticks, null, "current")], Hosts().Running()!);
     }
 
+    // A host whose image cannot be read may be this installation's: doubt, not a miss.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void A_host_of_this_installation_that_cannot_be_read_whole_makes_the_list_unknown_not_empty(bool startUnread)
+    [InlineData("start")]
+    [InlineData("command line")]
+    [InlineData("image")]
+    public void A_host_that_cannot_be_read_whole_makes_the_list_unknown_not_empty(string unread)
     {
-        running.Add(startUnread ? Seen(10, Path.Combine(root, "current"), "serve") with { StartedAt = null } : Seen(10, Path.Combine(root, "current"), null));
+        var seen = Seen(10, Path.Combine(root, "current"), unread == "command line" ? null : "serve");
+        running.Add(unread switch { "start" => seen with { StartedAt = null }, "image" => seen with { Image = null }, _ => seen });
 
         Assert.Null(Hosts().Running());
     }
@@ -128,6 +131,10 @@ public sealed class SupervisorHostsTests : IDisposable
         Assert.True(InstallStateFile.WriteProof(root, Proof(42, Ticks + 1, "work")));   // an earlier host's, with the same pid
         Assert.Null(await Hosts().ReadProof(host, default));
 
+        // Another profile's proof of this very process, under this profile's name: not this host's.
+        File.WriteAllText(InstallStateFile.ProofPath(root, "work")!, JsonSerializer.Serialize(Proof(42, Ticks, "play"), ProtocolJson.Options));
+        Assert.Null(await Hosts().ReadProof(host, default));
+
         Assert.True(InstallStateFile.WriteProof(root, Proof(42, Ticks, "work")));
         Assert.True((await Hosts().ReadProof(host, default))?.Serving);
     }
@@ -156,6 +163,7 @@ public sealed class SupervisorHostsTests : IDisposable
     }
 
     [WindowsFact("a real process, looked at and ended by its exact start")]
+    [Trait("Category", "Process")]
     public void A_real_process_is_alive_and_ended_only_by_its_exact_start()
     {
         using var p = Process.Start(new ProcessStartInfo("ping", ["-n", "60", "127.0.0.1"]) { UseShellExecute = false, CreateNoWindow = true })!;

@@ -36,14 +36,15 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
 
     // This installation's serving hosts (serve, from current\ or a slot), as the look's observation names them. Helpers
     // running the host's image (mcp, keepers, CLI verbs) and other installations' hosts are not among them. Null when a
-    // host of this installation cannot be read whole: not knowing is not "no host", which would start a second one.
+    // host of this installation, or a host whose image cannot be read (which may be one), cannot be read whole: not knowing is
+    // not "no host", which would start a second one.
     public IReadOnlyList<HostSeen>? Running()
     {
         var hosts = new List<HostSeen>();
         foreach (var p in machine.Running())
         {
-            if (p.Image is not { } image || !Path.IsPathFullyQualified(image) || !Named(image, HostImage)
-                || UpdateOwner.RootOf(Path.GetDirectoryName(image)!) is not { } of || !Same(of, root)) { continue; }
+            if (p.Image is not { } image || !Path.IsPathFullyQualified(image)) { return null; }
+            if (!Named(image, HostImage) || UpdateOwner.RootOf(Path.GetDirectoryName(image)!) is not { } of || !Same(of, root)) { continue; }
             if (NativeHostProcesses.Verb(p.CommandLine) is { } verb && verb != "serve") { continue; }
             if (p.StartedAt is not { } at || PackageProcesses.Profile(p.CommandLine, "host", out _) is not { } profile) { return null; }
             var folder = InstallStateFile.FolderOf(Path.GetDirectoryName(image)!);
@@ -86,7 +87,7 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
             if (await SaidBy(channel, host, ct).ConfigureAwait(false) is { } said) { return said.ToProof(); }
         }
         catch (Exception e) when (e is not OutOfMemoryException && !ct.IsCancellationRequested) { }
-        return InstallStateFile.ReadProof(root, host)?.ToProof();
+        return InstallStateFile.ReadProof(root, host) is { } file && Reconcile.SameProfile(file.Profile, host.Profile) ? file.ToProof() : null;
     }
 
     // Asked on one connection, so of one process: only once that process has proved it is this host is it told to leave,
