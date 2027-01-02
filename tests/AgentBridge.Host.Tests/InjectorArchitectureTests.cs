@@ -146,7 +146,7 @@ public sealed class InjectorArchitectureTests
     static readonly Type[] Wrappers = [typeof(GateTrackedInjector), typeof(InboxOwnedConsoleFence), TypedSendMarked];
 
     [Theory]
-    [InlineData(typeof(GateTrackedInjector)), InlineData(typeof(InboxOwnedConsoleFence))]
+    [InlineData(typeof(GateTrackedInjector)), InlineData(typeof(InboxOwnedConsoleFence)), InlineData(typeof(TypedSendMarks))] // the last: its private Marked
     public void The_tracking_wrapper_only_forwards_the_supplied_plan(Type wrapper)
     {
         var types = TypesWithin(wrapper).ToArray();

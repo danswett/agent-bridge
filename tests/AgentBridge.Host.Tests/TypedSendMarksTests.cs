@@ -64,8 +64,7 @@ public sealed class TypedSendMarksTests : IDisposable
         var marks = Marks();
         var started = new SemaphoreSlim(0);
         var typist = marks.Over(new Typist(() => { started.Release(); return never.Task; }));
-        // Copilot on #8508: each send has begun typing, so its mark is registered, before the next one and before the file
-        // is looked at.
+        // Copilot on #8508: each send is typing (its mark registered) before the next one and before the file is looked at.
         for (var i = 0; i < TypedSendMarks.Most + 6; i++) { _ = typist.InjectAsync(9, Keys()); Assert.True(await started.WaitAsync(Patience)); }
         await Settled(marks);
 
