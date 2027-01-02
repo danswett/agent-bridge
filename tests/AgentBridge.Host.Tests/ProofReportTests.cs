@@ -2,6 +2,8 @@ using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Local.Updates;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -15,13 +17,14 @@ public sealed class ProofReportTests : IDisposable
     readonly List<string> logged = [];
     readonly List<string> headless = [];
     readonly List<string> keepers = [];
-    bool serving = true, pipe = true, late, probeHolds;
+    bool serving = true, pipe = true, writes, late, probeHolds, freshHolds;
     Action? midLook; // run at the first read of the relay: as a look builds its report, after it decided `final`
     TimeSpan probe; // how long the pipe probe takes on the fake clock
     SessionStopSafetySnapshot? pass = Pass();
     RelayState relay = RelayState.Connecting;
     string? fault, throws;
     ManualResetEventSlim? blocked;
+    TaskCompletionSource? fresh;
 
     public void Dispose() => Directory.Delete(root, recursive: true);
 
@@ -39,19 +42,23 @@ public sealed class ProofReportTests : IDisposable
 
     string Payload => Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-" + new string('a', 64))).FullName;
 
+    // The host Report() names, as a supervisor sees it running.
+    static readonly HostSeen Seen = new("default", 4120, 638700000000000000, "0.1.2", null);
+
     static SessionStopSafetySnapshot Pass(params (string Id, int? Pid)[] sessions) => new(2, null, [.. sessions.Select(s => new SessionStopSafety(
         new Session { Id = s.Id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() },
         s.Pid is { } pid ? new SessionProcess(pid, DateTimeOffset.UnixEpoch) : null, true, true))]);
 
     ProofReport Report() => new(new ProofInputs
     {
-        Version = "0.1.2", Payload = Payload, Profile = "default", Serving = () => serving,
+        Version = "0.1.2", Payload = Payload, Profile = "default", Root = writes ? root : null, Serving = () => serving,
         PipeAnswers = _ => { if (probeHolds) { Hold(); } time.Advance(late ? ProofReport.Within + TimeSpan.FromSeconds(1) : probe); return pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task; },
         Pass = () => throws == "pass" ? throw new IOException("pass") : pass,
         Headless = id => { if (throws != "keepers") { Hold(); } return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
         KeeperSessions = () => { if (throws == "keepers") { Hold(); throw new IOException("store"); } lock (keepers) { return [.. keepers]; } },
         Relay = () => { (midLook, var run) = (null, midLook); run?.Invoke(); return relay; }, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
         Off = call => { if (blocked is null) { call(); return; } Park(call); }, Waiting = wait => waits.Writer.TryWrite(wait),
+        Fresh = _ => { if (freshHolds) { Hold(); } return fresh?.Task ?? Task.CompletedTask; },
     }, m => { lock (logged) { logged.Add(m); } });
 
     // With a read held, Off runs each read on its own thread and returns once it has ended (its answer in, as inline) or
@@ -69,9 +76,10 @@ public sealed class ProofReportTests : IDisposable
     readonly System.Threading.Channels.Channel<TimeSpan> waits = System.Threading.Channels.Channel.CreateUnbounded<TimeSpan>();
 
     // Runs the report to its end, moving the clock only when the report waits on it, by as much as it waits; `during`
-    // runs at the fifth wait.
-    async Task<TimeSpan> RunAsync(ProofReport report, Action? during = null)
+    // runs at the first wait where `when` holds (the fifth wait, without one), and must run.
+    async Task<TimeSpan> RunAsync(ProofReport report, Action? during = null, Func<bool>? when = null)
     {
+        var ran = during is null;
         var began = time.GetUtcNow();
         // Off this thread, as Start runs it: a report that blocks fails here rather than hanging the test.
         var running = Task.Run(() => report.RunAsync(CancellationToken.None));
@@ -80,10 +88,11 @@ public sealed class ProofReportTests : IDisposable
             var next = waits.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
             if (await Task.WhenAny(running, next) == running) { break; }
             var wait = await next;
-            if (looks == 4) { during?.Invoke(); }
+            if (!ran && (when?.Invoke() ?? looks == 4)) { ran = true; during!(); }
             time.Advance(wait);
         }
         await running.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(ran, "the moment 'during' waits for never came");
         // How long the report took by its own account, not by how far this loop then moved the clock.
         return report.Now().At - began;
     }
@@ -204,6 +213,22 @@ public sealed class ProofReportTests : IDisposable
         Assert.True(proof.ToProof().Serving);
     }
 
+    // Copilot on #10781: the pass the host's start took came before it could tell headless sessions apart (their keepers'
+    // `copilot --acp` runtimes), so only a pass the report asks for counts, and resumed sessions are not left out.
+    [Fact]
+    public async Task Only_a_pass_after_the_report_began_says_the_sessions_are_back()
+    {
+        pass = Pass(("typed-1", 100));
+        fresh = new();
+        var report = Report();
+        HostProof? early = null;
+
+        await RunAsync(report, during: () => { early = report.Now(); pass = Pass(("typed-1", 100), ("headless-1", 300)); fresh.SetResult(); });
+
+        Assert.True(early is { Reattached: false, Sessions: 0, Final: false });
+        Assert.True(report.Now() is { Reattached: true, Sessions: 2, Final: true } proof && proof.ToProof().Serving);
+    }
+
     // A pass that is under way (null) after one that completed is not "no pass": the last whole one stands at the deadline.
     [Fact]
     public async Task A_pass_under_way_at_the_deadline_does_not_undo_the_last_whole_one()
@@ -234,16 +259,18 @@ public sealed class ProofReportTests : IDisposable
 
     // A store that blocks (InboxStore.Open waits on its mutex) leaves what it would say unread, never the report late: the
     // final one is still said at 20 s, naming what could not be read. #8510 read the keepers on the look itself (Q12's P2);
-    // a pipe probe that blocks before it returns its task is run off the look as well (it then proves nothing).
+    // a pipe probe or the fresh pass's ask that blocks before it returns its task is run off the look as well (Copilot,
+    // #10781: SearchAfreshAsync runs discovery, store reads included, before it returns), and then proves nothing.
     [Theory]
     [InlineData("headless", "session headless-1: whether it is headless could not be read")]
     [InlineData("keepers", "session headless-1: its keeper has not registered")]
     [InlineData("probe", "session headless-1: whether it is headless could not be read")]
-    public async Task A_store_read_that_blocks_does_not_hold_the_final_report_past_its_deadline(string read, string unresolved)
+    [InlineData("fresh", null)]
+    public async Task A_store_read_that_blocks_does_not_hold_the_final_report_past_its_deadline(string read, string? unresolved)
     {
         pass = Pass(("headless-1", 300));
         headless.Add("headless-1");
-        (throws, probeHolds) = (read == "keepers" ? "keepers" : null, read == "probe");
+        (throws, probeHolds, freshHolds) = (read == "keepers" ? "keepers" : null, read == "probe", read == "fresh");
         blocked = new ManualResetEventSlim(false);
         try
         {
@@ -252,8 +279,8 @@ public sealed class ProofReportTests : IDisposable
             var took = await RunAsync(report);
 
             Assert.Equal(ProofReport.Within, took);
-            Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving == (read != "probe"));
-            Assert.Equal([unresolved], report.Now().Unresolved);
+            Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving == (read is not ("probe" or "fresh")));
+            Assert.Equal(unresolved is null ? [] : [unresolved], report.Now().Unresolved);
         }
         finally { blocked.Set(); }
     }
@@ -301,5 +328,112 @@ public sealed class ProofReportTests : IDisposable
 
         Assert.Equal(serving, report.Now().ToProof().Serving);
         Assert.Contains(serving ? "proof: serving" : "proof: the report stopped (IOException)", Assert.Single(logged));
+    }
+
+    // Dark: the report runs, and is written, only where update-owner.json names the supervisor.
+    [Theory]
+    [InlineData("{\"Owner\":\"supervisor\"}", true)]
+    [InlineData("{\"Owner\":\"app\"}", false)]
+    [InlineData(null, false)]
+    public void The_report_has_a_root_only_where_the_supervisor_owns_updates(string? owner, bool owns)
+    {
+        if (owner is not null) { File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), owner); }
+        Assert.Equal(owns ? root : null, ProofReport.SupervisorRoot(Payload));
+        Assert.Null(ProofReport.SupervisorRoot(Path.Combine(root, "elsewhere")));
+    }
+
+    [Fact]
+    public async Task With_a_root_the_report_is_also_a_file_beside_the_record_replacing_what_the_last_start_left()
+    {
+        writes = true;
+        File.WriteAllText(InstallStateFile.ProofPath(root, "default")!, "{\"version\":\"0.1.1\",\"pid\":1,\"final\":true,\"pipeAnswered\":true,\"storesOpen\":true,\"reattached\":true}");
+        pass = Pass(("typed-1", 100), ("headless-1", 300));
+        headless.Add("headless-1");
+        var report = Report();
+        HostProof? early = null;
+
+        // Once the file names the missing keeper, whatever look wrote it; the keeper then registers.
+        await RunAsync(report, during: () => { lock (keepers) { keepers.Add("headless-1"); } }, when: () => (early = InstallStateFile.ReadProof(root, Seen))?.Unresolved.Contains("session headless-1: its keeper has not registered") == true);
+
+        // Written before it is final, so a supervisor with no pipe sees it as it comes.
+        Assert.True(early is { Pid: 4120, Final: false, Keepers: 0 } && early.ToProof().Serving);
+        Assert.Equal(["session headless-1: its keeper has not registered"], early!.Unresolved);
+        var read = InstallStateFile.ReadProof(root, Seen)!;
+        var said = report.Now();
+        Assert.Equal((said.Version, said.Folder, said.Pid, said.Started, said.At, true, 2), (read.Version, read.Folder, read.Pid, read.Started, read.At, read.Final, read.Sessions));
+        Assert.Equal(["host-proof.default.json", "slots"], Directory.GetFileSystemEntries(root).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+    }
+
+    // R8 P2 on #8510: a write that fails (the file held open) is tried again at each look, so the supervisor is not left
+    // reading the last start's report. Copilot on #10781: the final report's write is tried again for as long again, and
+    // a file held past that is given up on and said.
+    [WindowsFact("holding the file stops its replacement only on Windows")]
+    public Task A_report_that_cannot_be_written_for_a_moment_is_written_once_it_can_be() => HeldAsync("a look");
+
+    [WindowsFact("holding the file stops its replacement only on Windows")]
+    public Task A_final_report_that_cannot_be_written_at_first_is_written_once_it_can_be() => HeldAsync("final");
+
+    [WindowsFact("holding the file stops its replacement only on Windows")]
+    public Task A_final_report_held_out_past_its_retries_is_given_up_on_and_said() => HeldAsync("never");
+
+    async Task HeldAsync(string until)
+    {
+        writes = true;
+        var path = InstallStateFile.ProofPath(root, "default")!;
+        File.WriteAllText(path, "{\"version\":\"0.1.1\",\"pid\":4120,\"started\":638700000000000000,\"final\":true}");
+        pass = Pass(("typed-1", 100));
+        var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var report = Report();
+
+            // Released once the failed write has been said, or once the report is final (its retries then under way).
+            await RunAsync(report, during: until == "never" ? null : held.Dispose,
+                when: until == "final" ? () => report.Now().Final : () => { lock (logged) { return logged.Count > 0; } });
+
+            held.Dispose();
+            var read = InstallStateFile.ReadProof(root, Seen)!;
+            Assert.Equal(until == "never" ? "0.1.1" : "0.1.2", read.Version);
+            Assert.Equal(["proof: the report beside the record could not be written; it is tried again at each look, and the pipe still answers it",
+                until == "never" ? "proof: the final report beside the record could not be written; the pipe still answers it" : "proof: the report beside the record is written again"],
+                logged.Where(m => !m.StartsWith("proof: serving", StringComparison.Ordinal)));
+            // Given up on exactly when the retries' own 20 s are over, by the fake clock.
+            if (until == "never") { Assert.Equal(ProofReport.Within, time.GetUtcNow() - report.Now().At); }
+        }
+        finally { held.Dispose(); }
+    }
+    // The root launcher is classified as the update observer, which may restart for a switch and read nothing else; the
+    // proof is what the supervisor reads, so it is the one read the observer is let through for (Copilot, #10781).
+    [Theory]
+    [InlineData(CallerKind.Other)]
+    [InlineData(CallerKind.UpdateObserver)]
+    public async Task Host_proof_is_unknown_without_a_report_and_asked_on_the_pipe_counts_as_the_pipe_answering(CallerKind caller)
+    {
+        pipe = false;
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "default", Folder = root, Version = "0.1.2", Running = new(false), Machine = new("machine", "Fixture", "windows", "0.1.2"),
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { },
+        });
+        // Any caller the pipe admits may read it, as host.status: the supervisor needs no standing the host does not yet give it.
+        var handler = LocalApi.Handler(null!, control, new Script(caller));
+        Assert.Null(await handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.Proof, default));
+        var report = control.Proof = Report();
+
+        var before = Assert.IsType<HostProof>(await handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.Proof, default));
+        await RunAsync(report);
+        relay = RelayState.Connected;
+        var after = Assert.IsType<HostProof>(await handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.Proof, default));
+
+        Assert.Equal((4120, true, false, false, false), (before.Pid, before.PipeAnswered, before.StoresOpen, before.Reattached, before.Final));
+        Assert.False(report.Now().PipeAnswered);
+        Assert.Equal((true, true, true, RelayState.Connected), (after.PipeAnswered, after.StoresOpen, after.Final, after.Relay));
+        if (caller == CallerKind.UpdateObserver)
+        { await Assert.ThrowsAsync<InvalidOperationException>(() => handler(new AgentPipeLaunchTests.Chan(), HostOps.Status, default)); }
+    }
+
+    sealed class Script(CallerKind kind) : ICallerGuard
+    {
+        public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(kind, "a script");
     }
 }

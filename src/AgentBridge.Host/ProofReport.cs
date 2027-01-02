@@ -11,11 +11,16 @@ sealed record ProofInputs
     public required string Version { get; init; }
     public required string Payload { get; init; }
     public required string Profile { get; init; }
+    // Where the report is also written: the installation's root, only where the supervisor owns updates. Null writes nothing.
+    public string? Root { get; init; }
     // The host has opened everything it opens before it serves, and serves (HostStartGate).
     public required Func<bool> Serving { get; init; }
     public required Func<CancellationToken, Task<bool>> PipeAnswers { get; init; }
     // One whole discovery pass (ISessionSource.CaptureStopSafety): the sessions that were running are listed again.
     public required Func<SessionStopSafetySnapshot?> Pass { get; init; }
+    // Asks for a fresh pass (SessionSource.SearchAfreshAsync). Only passes after it count: the one the host's start took
+    // came before it could tell headless sessions apart, so resumed ones and their missing keepers were left out.
+    public Func<CancellationToken, Task> Fresh { get; init; } = _ => Task.CompletedTask;
     public required Func<string, bool> Headless { get; init; }
     // The sessions whose keeper has registered with this host.
     public required Func<IReadOnlyCollection<string>> KeeperSessions { get; init; }
@@ -57,8 +62,13 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             false, false, false, RelayState.Off, 0, 0, []);
     }
 
-    // What is known now, with the relay as it is this moment.
-    public HostProof Now() => Volatile.Read(ref current) with { Relay = host.Relay() };
+    // host.proof: what is known now, with the relay as it is this moment. Asked on the pipe, the answer is itself the
+    // pipe answering, so the caller is not told "not yet" by the very thing that proves otherwise.
+    public HostProof Now(bool onThePipe = false)
+    {
+        var said = Volatile.Read(ref current);
+        return said with { Relay = host.Relay(), PipeAnswered = said.PipeAnswered || onThePipe };
+    }
 
     public static ProofReport Start(ProofInputs host, Action<string> log, CancellationToken stopping)
     {
@@ -67,9 +77,15 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         return report;
     }
 
+    // Dark (#8397): the installation's root where update-owner.json names the supervisor, else null. Then no report runs,
+    // and host.proof answers "unknown op", as a host from before it does.
+    public static string? SupervisorRoot(string payload) => UpdateOwner.RootOf(payload) is { } root && UpdateOwner.Supervisor(root) ? root : null;
+
     // Never throws: a report that fails says so in the log and leaves the last one standing.
     internal async Task RunAsync(CancellationToken stopping)
     {
+        // The fresh pass is asked for as long as the report runs, never after.
+        using var asking = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         try
         {
             var time = host.Time;
@@ -85,7 +101,25 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             // Nothing is final before a keeper read's answer is in: an empty pass once went final on the look that began it.
             var keepersIn = false;
             SessionStopSafetySnapshot? seen = null;
-            string? last = null;
+            Task? fresh = null;
+            // last is what was last said; written is what the file holds. A write that fails is tried again at every look
+            // until the file holds what was said, so one locked moment never leaves the supervisor an earlier report.
+            string? last = null, written = null;
+            var failing = false;
+            void Write(HostProof proof, string said)
+            {
+                if (host.Root is not { } root || written == said) { return; }
+                if (InstallStateFile.WriteProof(root, proof))
+                {
+                    if (failing) { log("proof: the report beside the record is written again"); }
+                    (written, failing) = (said, false);
+                }
+                else if (!failing)
+                {
+                    failing = true;
+                    log("proof: the report beside the record could not be written; it is tried again at each look, and the pipe still answers it");
+                }
+            }
             var pipe = false;
             while (true)
             {
@@ -94,8 +128,11 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 // An answer counts only inside the budget: one that returns after it (a probe that blocked) proves nothing.
                 if (serving && !pipe && left > TimeSpan.Zero)
                 { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false) && time.GetElapsedTime(began) < Within; }
+                // Only a pass after the fresh one asked for counts (ProofInputs.Fresh); one that fails is asked for again. Asked off
+                // the look: SearchAfreshAsync runs discovery, store reads included, before it returns its task.
+                if (serving && fresh is null or { IsFaulted: true } or { IsCanceled: true }) { fresh = Off(() => host.Fresh(asking.Token)).Unwrap(); }
                 // A pass under way says nothing new: the last whole one stands.
-                var pass = serving ? (seen = host.Pass() ?? seen) : null;
+                var pass = serving && fresh is { IsCompletedSuccessfully: true } ? (seen = host.Pass() ?? seen) : null;
                 string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
                 foreach (var (id, known) in reading is { IsCompletedSuccessfully: true } ? reading.Result : []) { if (known is { } k) { kinds[id] = k; } }
                 if (reading is { IsCompleted: true }) { reading = null; }
@@ -120,11 +157,20 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
                 var now = Said(proof);
                 if (now != last) { last = now; Volatile.Write(ref current, proof); }
+                Write(Volatile.Read(ref current), last);
                 if (final)
                 {
                     var served = proof.ToProof();
                     log($"proof: {(served.Serving ? "serving" : $"not serving ({served.Missing})")} {time.GetElapsedTime(began).TotalSeconds:0.0} s after it began: {proof.Sessions} session(s), "
                         + $"{proof.Keepers} keeper(s), relay {proof.Relay.ToString().ToLowerInvariant()}{(unresolved.Count == 0 ? "" : $"; unresolved: {string.Join("; ", unresolved)}")}");
+                    // The final report is what a supervisor decides on: its write is tried again for as long again, then given up.
+                    var retrying = time.GetTimestamp();
+                    while (host.Root is not null && written != last && time.GetElapsedTime(retrying) < Within)
+                    {
+                        await DelayAsync(Poll, stopping).ConfigureAwait(false);
+                        Write(Volatile.Read(ref current), last);
+                    }
+                    if (host.Root is not null && written != last) { log("proof: the final report beside the record could not be written; the pipe still answers it"); }
                     return;
                 }
                 // No wait runs past the budget; with none left (it ran out during this look), the next look is the final one.
@@ -134,6 +180,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"proof: the report stopped ({e.GetType().Name}); what it last said stands"); }
+        finally { asking.Cancel(); }
     }
 
     // A session whose input is its inbox is a headless one. One that cannot be read is null: asked again at the next
