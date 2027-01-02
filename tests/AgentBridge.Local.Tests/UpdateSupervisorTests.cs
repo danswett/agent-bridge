@@ -246,7 +246,11 @@ public sealed class UpdateSupervisorTests : IDisposable
             _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
             machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
 
+        var stateFile = Path.Combine(root, InstallStateFile.FileName);
+        var written = File.ReadAllBytes(stateFile);
         Assert.IsType<Step.Switch>(Look());
+        // The pin comes before the record write: a refused one leaves the record as it was, byte for byte.
+        Assert.Equal(written, File.ReadAllBytes(stateFile));
         Assert.Equal(new Step.Prepare(Broken), Look());
         Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
     }

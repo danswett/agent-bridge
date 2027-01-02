@@ -27,7 +27,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
 
         Assert.Equal((SwitchResult.Switched, false), (outcome.Result, outcome.EndedByForce));
         // The folder is checked and held before the old host is asked, never while no host runs (#10811).
-        Assert.Equal(["write", "pin 0.1.5", $"ask {old.Pid}", "start 0.1.5", "proof 0.1.5", "write"], machine.Effects);
+        Assert.Equal(["pin 0.1.5", "write", $"ask {old.Pid}", "start 0.1.5", "proof 0.1.5", "write"], machine.Effects);
         Assert.Equal(0.4 * Second, machine.At("start 0.1.5"));
         // The host was away for as long as the new one took to serve, and the sequence added nothing of its own.
         Assert.Equal(0.7 * Second, outcome.HostAway);
@@ -41,6 +41,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
     {
         var old = machine.Run(P, N);
         machine.FailsVerification.Add("0.1.5");
+        var before = machine.Record;
 
         var outcome = Switch(old);
 
@@ -48,7 +49,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.DoesNotContain(machine.Effects, e => e.StartsWith("ask") || e.StartsWith("end") || e.StartsWith("start"));
         Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
         Assert.Equal(0, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
-        Assert.Equal(SwitchResult.Unverified, outcome.Result);
+        Assert.Equal((SwitchResult.Unverified, before, before), (outcome.Result, machine.Record, outcome.State));
     }
 
     [Theory]
@@ -277,7 +278,9 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         machine.RecordCannotBeWritten = true;
         var outcome = Switch(old);
         Assert.Equal((SwitchResult.Unfinished, TimeSpan.Zero), (outcome.Result, machine.Elapsed));
-        Assert.Empty(machine.Journal);
+        // The folder was pinned first, and let go when the write failed.
+        Assert.Equal(["pin 0.1.5"], machine.Effects);
+        Assert.True(Assert.Single(machine.Leases).Released);
         Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
     }
 

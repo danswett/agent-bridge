@@ -41,7 +41,22 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var trial = to != state.Current;
         var back = (trial ? state.Current : state.Previous) is { } fallback && verifies(fallback) ? fallback : to;
 
-        // The record first, and always: pending names the folder before anything runs from it, and a record that
+        // An earlier run got as far as the start and stopped: the host is already the one on trial, and only its proof is owed.
+        var resumed = old is not null && Reconcile.SameFolder(old.Folder, to.Folder) && hosts.Alive(old.Pid, old.Started);
+
+        // Checked and held before anything else: a folder that no longer verifies is never switched to, the record is left
+        // as it was, and the check never runs while no host serves (#10811). It is reported as Reconcile reports such a
+        // folder, and not counted: no host of it ran. The pin changes nothing a host or the record holds.
+        IDisposable? pinned = null;
+        if (!resumed && (pinned = hosts.Pin(to)) is null)
+        {
+            return Said(SwitchResult.Unverified, state, $"could not switch to {to.Version}: the folder of {to.Version} is missing or fails verification, "
+                + $"so {profile}'s host was left as it is", null, false, null);
+        }
+        // Let go on every way out before Start; once handed to Start, the lease is the host's for its life.
+        using var held = pinned is null ? null : new Held(pinned);
+
+        // The record next, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
         // could not take the failed-proof count would end and start its host on every look.
         // A host put back on current is named as owing its proof until it gives it, so a run cut short still leaves that said.
@@ -51,23 +66,12 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var forced = false;
         long? gone = null;
         HostSeen? started;
-        if (old is not null && Reconcile.SameFolder(old.Folder, to.Folder) && hosts.Alive(old.Pid, old.Started))
+        if (held is null)
         {
-            // An earlier run got this far and stopped: the host is already the one on trial, and only its proof is owed.
             started = old;
         }
         else
         {
-            // Checked and held before the old host is asked: a folder that no longer verifies is never switched to, and
-            // the check never runs while no host serves (#10811). It is reported as Reconcile reports such a folder, and
-            // not counted: no host of it ran.
-            if (hosts.Pin(to) is not { } pinned)
-            {
-                return Said(SwitchResult.Unverified, recorded, $"could not switch to {to.Version}: the folder of {to.Version} is missing or fails verification, "
-                    + $"so {profile}'s host was left as it is", null, false, null);
-            }
-            // Let go if the switch stops before Start; once handed to Start, the lease is the host's for its life.
-            using var held = new Held(pinned);
             if (old is not null && hosts.Alive(old.Pid, old.Started))
             {
                 // Elapsed time, never the wall clock: a clock set back or forward must not move either deadline (#9510).
