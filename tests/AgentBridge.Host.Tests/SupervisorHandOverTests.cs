@@ -146,8 +146,7 @@ public sealed class SupervisorHandOverTests
     [Fact]
     public async Task An_ask_whose_switch_file_read_straddles_an_accepted_one_answers_leaving()
     {
-        using var reading = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
+        using ManualResetEventSlim reading = new(), release = new();
         var calls = 0;
         var handOver = new SupervisorHandOver(() => { if (Interlocked.Increment(ref calls) == 1) { reading.Set(); release.Wait(Patience); return false; } return true; },
             _ => Task.FromResult(true), () => { }, () => { }, time, logged.Add);
@@ -173,15 +172,12 @@ public sealed class SupervisorHandOverTests
             _ => fault == "close-blocks" ? Task.FromResult(release.Wait(Patience)) : fault == "log-blocks" ? Task.FromResult(false) : new TaskCompletionSource<bool>().Task,
             () => { Interlocked.Increment(ref stops); stopped.TrySetResult(); }, () => Interlocked.Increment(ref exits), time,
             m => { if (fault == "log-blocks" && m.Contains("still in progress")) { release.Wait(Patience); } });
-        try
-        {
-            var asking = Task.Run(handOver.Accept);
-            if (fault == "log-blocks") { await asking.WaitAsync(Patience); _ = Task.Run(handOver.LeaveAsync); }
-            for (var spin = 0; !stopped.Task.IsCompleted && spin < 100; spin++) { time.Advance(TimeSpan.FromMilliseconds(100)); await Task.Delay(20); }
+        var asking = Task.Run(handOver.Accept);
+        if (fault == "log-blocks") { await asking.WaitAsync(Patience); _ = Task.Run(handOver.LeaveAsync); }
+        for (var spin = 0; !stopped.Task.IsCompleted && spin < 100; spin++) { time.Advance(TimeSpan.FromMilliseconds(100)); await Task.Delay(20); }
+        release.Set();
 
-            Assert.Equal((1, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
-        }
-        finally { release.Set(); }
+        Assert.Equal((1, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
     }
     // A stop that hangs, throws, or a close that never answers: the host said it was leaving, and it leaves.
     [Theory]
