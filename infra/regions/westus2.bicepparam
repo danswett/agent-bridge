@@ -37,6 +37,8 @@ param production = {
   // The relay's create-only feedback role was assigned before the template named it: adopt that assignment (#7446).
   feedbackAccessName: 'cef7828f-1393-4b80-a198-0b0e3e26ab50'
   rosterStorageName: 'abrosterprodwus2'
+  // Role seats (roleSeatsV1, docs/relay-deploy.md): on in staging since #7123; here only after staging's what-if, deploy and smoke.
+  roleSeats: true
 }
 
 param staging = {
