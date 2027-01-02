@@ -323,7 +323,8 @@ public sealed class DeliveryGate
         lock (state)
         {
             Expire();
-            return !Excludes(allowExclusion) && sessions.TryAdd(sessionId, request);
+            // Copilot on #10794: closed for good too, or a keeper refresh (which claims with no delivery admission) could end a keeper.
+            return !Excludes(allowExclusion) && !closedForGood && sessions.TryAdd(sessionId, request);
         }
     }
 

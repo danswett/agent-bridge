@@ -53,6 +53,24 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Empty(woken);
     }
 
+    // Copilot on #10794: a retry of a reply this host already took, once it is handing over, is told its retained outcome, never busy, which
+    // its sender would take as nothing sent and send again. Nothing is appended or woken for it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_host_handing_over_tells_a_retried_reply_what_became_of_it()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        var reply = Reply();
+        var first = await delivery.ReplyAsync(reply, "phone", default);
+        Assert.Equal(AnswerOutcome.Queued, first.Outcome);
+        woken.Clear();
+        delivery.Leaving = () => true;
+
+        Assert.Equal(first.Outcome, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+    }
+
     // Chief S54: mail to a headless session whose turn is still running (an ACP session takes one prompt per turn) tells its sender it is
     // held behind that turn and for how long, not merely queued; with no open turn it reads as before.
     [WindowsFact("the inbox store is DPAPI-sealed")]
