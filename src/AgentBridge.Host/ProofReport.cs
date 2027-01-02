@@ -122,9 +122,9 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                         + $"{proof.Keepers} keeper(s), relay {proof.Relay.ToString().ToLowerInvariant()}{(unresolved.Count == 0 ? "" : $"; unresolved: {string.Join("; ", unresolved)}")}");
                     return;
                 }
-                // No wait runs past the budget, so the final report is said at 20 s however long the look took.
+                // No wait runs past the budget; with none left (it ran out during this look), the next look is the final one.
                 left = Within - time.GetElapsedTime(began);
-                await DelayAsync(left < Poll ? left : Poll, stopping).ConfigureAwait(false);
+                if (left > TimeSpan.Zero) { await DelayAsync(left < Poll ? left : Poll, stopping).ConfigureAwait(false); }
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
@@ -160,7 +160,8 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         try
         {
-            var answer = host.PipeAnswers(bound.Token).WaitAsync(wait, host.Time, stopping);
+            // Off the look too: a probe that blocks before it returns its task must not hold the look past its wait.
+            var answer = Off(() => host.PipeAnswers(bound.Token)).Unwrap().WaitAsync(wait, host.Time, stopping);
             if (!answer.IsCompleted) { host.Waiting(wait); }
             return await answer.ConfigureAwait(false);
         }
