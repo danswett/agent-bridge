@@ -165,7 +165,7 @@ public sealed class HostSwitchTests : IDisposable
             }).WaitAsync(Prompt);
             Assert.True(host.View is { Entry.Sessions: 2 });
             using var patience = new CancellationTokenSource(Prompt);
-            while (!said.Any(l => l.StartsWith("switch: phase relay", StringComparison.Ordinal))) { await Task.Delay(5, patience.Token); }
+            while (!said.Any(l => l.StartsWith("switch: phase relay", StringComparison.Ordinal)) || Volatile.Read(ref stuck.Waiting) == 0) { await Task.Delay(5, patience.Token); }
             Assert.Equal(1, Volatile.Read(ref stuck.Waiting));   // the record's queue is one call deep, still at the read
         }
 
