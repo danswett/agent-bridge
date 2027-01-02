@@ -105,16 +105,16 @@ public sealed class HostSwitchTests : IDisposable
         Left();
         var slow = new Slow(Path_);
         var back = Host("new", store: slow);
-        var (seen, told) = (new List<string>(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-        back.Changed = () => { lock (seen) { seen.Add(back.View!.Entry.Cause); } told.TrySetResult(); };
+        var (seen, told, updated) = (new List<string>(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        back.Changed = () => { var cause = back.View!.Entry.Cause; lock (seen) { seen.Add(cause); } told.TrySetResult(); if (cause == "update") { updated.TrySetResult(); } };
         back.Mark(SwitchRecord.Pipe);
         back.Mark(SwitchRecord.Stores, 5);
         await told.Task.WaitAsync(Prompt);   // the first notice; a missing one fails here, never hangs the run
 
         slow.Release.Set();
-        await back.Flushed.WaitAsync(Prompt);
-
-        Assert.Equal(["unknown", "update"], seen);
+        await updated.Task.WaitAsync(Prompt);   // Flushed does not order it: the late read queues its notice after any snapshot
+        string[] copy; lock (seen) { copy = [.. seen]; }
+        Assert.Equal(["unknown", "update"], copy);
     }
 
     [Fact]
@@ -172,12 +172,13 @@ public sealed class HostSwitchTests : IDisposable
         }
 
         Directory.Delete(root);   // nowhere to write: the measurement is lost, said once, and nothing else changes
-        var lost = Host("lost");
+        var lostSaid = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lost = Host("lost", log: l => { lock (logged) { logged.Add(l); } if (l.StartsWith("switch: not measured:", StringComparison.Ordinal)) { lostSaid.TrySetResult(); } });
         lost.Mark(SwitchRecord.Pipe);
         lost.Mark(SwitchRecord.Stores, 3);
-        await lost.Flushed;
+        await lostSaid.Task.WaitAsync(Prompt); await lost.Flushed.WaitAsync(Prompt);   // said from the record's queue, after a Flushed snapshot
         Directory.CreateDirectory(root);
-        Assert.Single(logged, l => l.StartsWith("switch: not measured: the record could not be written", StringComparison.Ordinal));
+        lock (logged) { Assert.Single(logged, l => l.StartsWith("switch: not measured: the record could not be written", StringComparison.Ordinal)); }
         Assert.NotNull(lost.View);
     }
 }
