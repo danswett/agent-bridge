@@ -102,7 +102,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public Func<Running, CancellationToken, Task> OnAsk = (_, _) => Task.CompletedTask;
     // What a host of a version says of itself, by how long it has run; versions not listed serve at once.
     public readonly Dictionary<string, Func<TimeSpan, Task<Proof?>>> ProofOf = [];
-    public readonly HashSet<string> CannotStart = [], ExitsAtStart = [];
+    public readonly HashSet<string> CannotStart = [], ExitsAtStart = [], FailsVerification = [];
     // "<effect>:<n>", as in Journal: the machine dies just after the nth such effect.
     public string? CrashAfter;
     readonly Dictionary<string, int> done = [];
@@ -125,6 +125,8 @@ sealed class FakeHostProcesses : IHostProcesses
         Processes.Add(new() { Seen = seen, Version = version, StartedAt = Time.GetUtcNow() });
         return seen;
     }
+
+    public bool Verifies(VersionRef version) => !FailsVerification.Contains(version.Version);
 
     public HostSwitcher Switcher() => new(this, Write, Time, Log.Add) { Calls = Calls.Run };
 
@@ -210,5 +212,5 @@ sealed class FakeHostProcesses : IHostProcesses
 
     // What an observer would hand the planner right now: the record, every folder verifying, the hosts that run.
     public Observed Seen(string profile, VersionRef? offered, params VersionRef[] folders) => new(StateRead.Ok, Record, null,
-        [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow());
+        [.. folders.Select(f => new FolderSeen(f, Verifies(f)))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow());
 }
