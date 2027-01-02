@@ -1587,7 +1587,8 @@ write at a time in the order seen and behind the restart, never the host's recor
 so it can never land over one a running host is completing. The next host reads both: a
 crash of a host that had served becomes a departure of its own (`cause=crash`), one of a
 start that never served keeps the first departure, and either adds `crash=0x...` to the
-line; a sight older than the record's last mark changes nothing. Told only by a launcher
+line; a sight older than the record's last mark changes nothing, and a host that found
+the profile taken (exit 3) tells nothing. Told only by a launcher
 that serves a profile (not a shadow run), and only where `update-owner.json` names the
 supervisor (`LauncherExits`).
 
