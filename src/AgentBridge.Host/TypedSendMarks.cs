@@ -76,6 +76,8 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
 
     IReadOnlyList<CutSend> ReadPrevious()
     {
+        List<string> lines = [];
+        CutSend[] cut = [];
         try
         {
             byte[] bytes;
@@ -84,23 +86,25 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
                 bytes = new byte[file.Length is > 0 and <= Limit ? file.Length : throw new InvalidDataException("its size")];
                 file.ReadExactly(bytes);
             }
-            var cut = (JsonSerializer.Deserialize<Marks>(bytes, ProtocolJson.Options)?.Sends ?? []).OfType<CutSend>().Take(Most)
+            cut = (JsonSerializer.Deserialize<Marks>(bytes, ProtocolJson.Options)?.Sends ?? []).OfType<CutSend>().Take(Most)
                 .Select(s => s with { Sessions = [.. (s.Sessions ?? []).OfType<string>().Take(MostSessions)] }).ToArray();
             foreach (var send in cut)
             {
                 var who = send.Sessions.Count > 0 ? $"session {string.Join(", ", send.Sessions.Select(s => s[..Math.Min(8, s.Length)]))}" : $"the console of pid {send.Pid}";
-                Say($"a typed message to {who} may not have arrived: the host before this one ended while typing it (begun {send.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z)");
+                var begun = send.At is { } at ? $"{at.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z" : "at a time not known";
+                lines.Add($"a typed message to {who} may not have arrived: the host before this one ended while typing it (begun {begun})");
             }
-            return cut;
         }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return []; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
         // Copilot on #8508: a time that is not one (FormatException from UtcTimeConverter) is an unreadable mark too.
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or NotSupportedException or FormatException)
         {
-            Say($"the last host's typed-send marks could not be read ({e.GetType().Name}); whether it was ended while typing is not known");
-            return [];
+            lines.Add($"the last host's typed-send marks could not be read ({e.GetType().Name}); whether it was ended while typing is not known");
         }
         finally { Remove(); }
+        // Copilot on #10798: said off the read, so a log that hangs keeps neither the file nor this host's first write waiting.
+        if (lines.Count > 0) { Track(Task.Run(() => lines.ForEach(Say))); }
+        return cut;
     }
 
     // Before the worker starts, for WriteWithin at most, the switch file's and the sessions' reads included (Copilot on #8508).
@@ -240,8 +244,9 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
     // Nothing is started for a reason already said.
     void SayLater(string reason, string message)
     {
-        lock (sync) { if (said.Contains(reason)) { return; } }
-        Track(Task.Run(() => SayOnce(reason, message)));
+        // Reserved before the task is queued (Copilot on #10798), so a burst queues one task per reason, not one per call.
+        lock (sync) { if (!said.Add(reason)) { return; } }
+        Track(Task.Run(() => Say(message)));
     }
 
     void SayOnce(string reason, string message)

@@ -74,6 +74,7 @@ public sealed class TypedSendMarksTests : IDisposable
         var next = Marks();
 
         var left = await next.Previous();
+        await Settled(next);
 
         var send = Assert.Single(left);
         Assert.Equal((7, "1a2b3c4d-0000-seven", time.GetUtcNow().AddSeconds(-5)), (send.Pid, Assert.Single(send.Sessions), send.At));
@@ -300,11 +301,44 @@ public sealed class TypedSendMarksTests : IDisposable
     public async Task Marks_that_cannot_be_read_are_said_to_be_unknown_and_removed(string text)
     {
         File.WriteAllText(Mark, text);
+        var marks = Marks();
 
-        Assert.Empty(await Marks().Previous());
+        Assert.Empty(await marks.Previous());
 
+        await Settled(marks);
         Assert.Contains("is not known", Assert.Single(logged));
         Assert.False(File.Exists(Mark));
+    }
+
+    // Copilot on #10798: a mark with no time is still said, its time not known, never dropped with the file unreported.
+    [Fact]
+    public async Task A_mark_with_no_time_is_still_said_with_its_time_unknown()
+    {
+        File.WriteAllText(Mark, "{\"sends\":[{\"pid\":7,\"sessions\":[\"1a2b3c4d-0000-seven\"],\"at\":null}]}");
+        var marks = Marks();
+
+        Assert.Null(Assert.Single(await marks.Previous()).At);
+
+        await Settled(marks);
+        Assert.Equal("a typed message to session 1a2b3c4d may not have arrived: the host before this one ended while typing it (begun at a time not known)", Assert.Single(logged));
+        Assert.False(File.Exists(Mark));
+    }
+
+    // Copilot on #10798: the report is said off the read, so a log that hangs neither keeps the last host's file nor holds this host's marks.
+    [Fact]
+    public async Task A_log_that_hangs_holds_neither_the_last_hosts_marks_nor_this_hosts()
+    {
+        using var release = new ManualResetEventSlim();
+        File.WriteAllText(Mark, "{\"sends\":[{\"pid\":3,\"sessions\":[],\"at\":\"2026-12-18T20:01:02.000Z\"}]}");
+        logging = () => release.Wait(Patience);
+        var marks = Marks();
+        string? seen = null;
+
+        Assert.Single(await marks.Previous().WaitAsync(TimeSpan.FromSeconds(5)));
+        await marks.Over(new Typist(() => { seen = File.ReadAllText(Mark); return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")); })).InjectAsync(7, Keys()).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Contains("\"pid\":7", seen);
+        release.Set();
     }
 
     [Fact]
