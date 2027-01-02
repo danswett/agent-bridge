@@ -45,20 +45,24 @@ public static partial class InstallStateFile
     public static string? FolderOf(string payload) => UpdateOwner.RootOf(payload) is { } root
         ? Path.GetRelativePath(root, Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload))).Replace('\\', '/') : null;
 
-    // Beside the record, one per profile (each profile has its own host). Null for a name no profile folder may have.
-    public static string? ProofPath(string root, string profile) =>
-        ProfileFolders.IsValidProfile(profile) ? Path.Combine(root, $"host-proof.{profile}.json") : null;
+    // Beside the record, one per profile (each profile has its own host). Null for a name no profile folder may have, and
+    // for a root that is not a whole path: a relative one would land wherever this process happens to run.
+    public static string? ProofPath(string root, string profile)
+    {
+        try { return ProfileFolders.IsValidProfile(profile) && Path.IsPathFullyQualified(root) ? Path.Combine(Path.GetFullPath(root), $"host-proof.{profile}.json") : null; }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
 
     // The host's write: whole or not at all, and replaced each time, so it holds one start and never grows. False when
     // it was not written; nothing is thrown, because nothing the host does may depend on this file.
     public static bool WriteProof(string root, HostProof proof)
     {
-        if (ProofPath(root, proof.Profile) is not { } path) { return false; }
-        // A name of its own, made new: nothing left at a predictable name (a link, say) can redirect the write.
-        var staging = $"{path}.{Guid.NewGuid():N}.tmp";
+        string? staging = null;
         try
         {
-            if (Linked(path)) { return false; }
+            if (ProofPath(root, proof.Profile) is not { } path || Linked(path)) { return false; }
+            // A name of its own, made new: nothing left at a predictable name (a link, say) can redirect the write.
+            staging = $"{path}.{Guid.NewGuid():N}.tmp";
             // Capped as a read caps it, so entries a reader would discard cannot push a serving host past Limit.
             var bytes = JsonSerializer.SerializeToUtf8Bytes(proof with { Unresolved = [.. proof.Unresolved.Take(HostProof.MostUnresolved)] }, ProtocolJson.Options);
             if (bytes.Length > Limit) { return false; }
@@ -66,10 +70,10 @@ public static partial class InstallStateFile
             File.Move(staging, path, overwrite: true);
             return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
         finally
         {
-            try { File.Delete(staging); }
+            try { if (staging is not null) { File.Delete(staging); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
     }
