@@ -1533,7 +1533,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             Version = HostVersion(), Payload = AppContext.BaseDirectory, Profile = profile, Root = proofRoot, Serving = () => startGate.IsServing,
             PipeAnswers = ct => local is null ? Task.FromResult(false) : SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct),
-            Pass = source.CaptureStopSafety, Headless = hostInbox.Owns, KeeperSessions = () => [.. headless.Channels.Connected().Select(headless.Named).OfType<string>()],
+            Pass = source.CaptureStopSafety, Fresh = source.SearchAfreshAsync, Headless = hostInbox.Owns, KeeperSessions = () => [.. headless.Channels.Connected().Select(headless.Named).OfType<string>()],
             Relay = () => control.RelayNow.State, StoreFault = () => hostInbox.Attention,
         }, Log, stop.Token);
     }

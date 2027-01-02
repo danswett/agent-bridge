@@ -342,8 +342,8 @@ downgrade (#568).
 ## The host's proof of its own start (#8403)
 
 `ProofReport` (`AgentBridge.Host`) says what this start of the host has proved, for the update supervisor's switch
-(#8397, not in use yet): its pipe answers, its stores are open and its sessions are listed again (all three required), and
-beside those, never required, the relay's state, how many keepers have registered, and by name whatever is not back.
+(#8397, not in use yet): its pipe answers, its stores are open and its sessions are listed again by a discovery pass it asks for
+(all three required), and beside those, never required, the relay's state, how many keepers have registered, and by name whatever is not back.
 Unlike #7279's `SwitchHealthReport` (which the old slot switch still uses), it is said on every start and needs no relay.
 It runs on every start, beside it and never in its way: it reads only what the host already holds, its store reads run off
 its own look, and it looks four times a second until it is final (all three proved and every headless session's keeper

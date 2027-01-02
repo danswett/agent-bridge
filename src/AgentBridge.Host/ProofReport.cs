@@ -18,6 +18,9 @@ sealed record ProofInputs
     public required Func<CancellationToken, Task<bool>> PipeAnswers { get; init; }
     // One whole discovery pass (ISessionSource.CaptureStopSafety): the sessions that were running are listed again.
     public required Func<SessionStopSafetySnapshot?> Pass { get; init; }
+    // Asks for a fresh pass (SessionSource.SearchAfreshAsync). Only passes after it count: the one the host's start took
+    // came before it could tell headless sessions apart, so resumed ones and their missing keepers were left out.
+    public Func<CancellationToken, Task> Fresh { get; init; } = _ => Task.CompletedTask;
     public required Func<string, bool> Headless { get; init; }
     // The sessions whose keeper has registered with this host.
     public required Func<IReadOnlyCollection<string>> KeeperSessions { get; init; }
@@ -76,6 +79,8 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
     // Never throws: a report that fails says so in the log and leaves the last one standing.
     internal async Task RunAsync(CancellationToken stopping)
     {
+        // The fresh pass is asked for as long as the report runs, never after.
+        using var asking = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         try
         {
             var time = host.Time;
@@ -89,6 +94,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             Task<IReadOnlyCollection<string>>? keeping = null;
             IReadOnlyCollection<string> back = [];
             SessionStopSafetySnapshot? seen = null;
+            Task? fresh = null;
             // last is what was last said; written is what the file holds. A write that fails is tried again at every look
             // until the file holds what was said, so one locked moment never leaves the supervisor an earlier report.
             string? last = null, written = null;
@@ -115,8 +121,14 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 // An answer counts only inside the budget: one that returns after it (a probe that blocked) proves nothing.
                 if (serving && !pipe && left > TimeSpan.Zero)
                 { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false) && time.GetElapsedTime(began) < Within; }
+                // Only a pass after the fresh one asked for counts (ProofInputs.Fresh); one that fails is asked for again.
+                if (serving && fresh is null or { IsFaulted: true } or { IsCanceled: true })
+                {
+                    try { fresh = host.Fresh(asking.Token); }
+                    catch (Exception e) when (e is not OutOfMemoryException) { fresh = Task.FromException(e); }
+                }
                 // A pass under way says nothing new: the last whole one stands.
-                var pass = serving ? (seen = host.Pass() ?? seen) : null;
+                var pass = serving && fresh is { IsCompletedSuccessfully: true } ? (seen = host.Pass() ?? seen) : null;
                 string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
                 foreach (var (id, known) in reading is { IsCompletedSuccessfully: true } ? reading.Result : []) { if (known is { } k) { kinds[id] = k; } }
                 if (reading is { IsCompleted: true }) { reading = null; }
@@ -151,7 +163,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                     var retrying = time.GetTimestamp();
                     while (host.Root is not null && written != last && time.GetElapsedTime(retrying) < Within)
                     {
-                        await Task.Delay(Poll, time, stopping).ConfigureAwait(false);
+                        await DelayAsync(Poll, stopping).ConfigureAwait(false);
                         Write(Volatile.Read(ref current), last);
                     }
                     if (host.Root is not null && written != last) { log("proof: the final report beside the record could not be written; the pipe still answers it"); }
@@ -162,6 +174,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"proof: the report stopped ({e.GetType().Name}); what it last said stands"); }
+        finally { asking.Cancel(); }
     }
 
     // A session whose input is its inbox is a headless one. One that cannot be read is null: asked again at the next
