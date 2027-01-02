@@ -81,7 +81,7 @@ public sealed partial class FleetListTests
     }
 
     [Fact]
-    public async Task A_change_between_pages_is_invisible_and_each_page_is_audited()
+    public async Task A_change_between_pages_is_invisible_and_no_page_writes_an_audit_row()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
@@ -94,7 +94,7 @@ public sealed partial class FleetListTests
         Assert.Equal(second.GetRawText(), (await List(op, chan, Next(next))).GetRawText());
         Assert.Single(roster.SeenFresh);
         Assert.Equal(3, audited.Count);
-        Assert.Equal(3, Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl").SelectMany(File.ReadAllLines).Count(l => l.Contains("fleet.list")));
+        Assert.Empty(Directory.Exists(Path.Combine(root, "audit")) ? Directory.EnumerateFiles(Path.Combine(root, "audit"), "agents-*.jsonl") : []);
     }
 
     [Theory, InlineData(false), InlineData(true)]
@@ -380,6 +380,51 @@ public sealed partial class FleetListTests
         var after = await List(op, chan, Next(cursor));
         Assert.All(after.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("health", out _)));
         Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
+    }
+
+    // #9050 review: a later page recomputes lastKnown in its fence, gaining it when live health expires and losing it once the
+    // signed health no longer verifies; and a stale field keeps its last-known value while the other field is still live.
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Held_pages_recompute_last_known_and_each_field_falls_back_on_its_own()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        var verified = true;
+        roster.Machines = BigFleet().Select((m, i) =>
+        {
+            var health = new MachineHealth(new("0.1.0", time.GetUtcNow().AddSeconds(-55)), null);
+            return m with { HasRegistryRecord = true, Order = ("0123456789abcdef", 1, time.GetUtcNow()), HealthReader = () => verified ? health : null };
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("lastKnown", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.All((await List(op, chan, Next(cursor))).GetProperty("machines").EnumerateArray(), m =>
+            Assert.Equal("0.1.0", m.GetProperty("lastKnown").GetProperty("hostVersion").GetProperty("value").GetString()));
+        verified = false;
+        Assert.All((await List(op, chan, Next(cursor))).GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("lastKnown", out _)));
+
+        var now = time.GetUtcNow();
+        var mixed = FleetList.ProjectMachines([BigFleet()[0] with { HasRegistryRecord = true, Order = ("0123456789abcdef", 1, now),
+            Health = new(new("0.1.0", now.AddSeconds(-120)), new("current", now)) }], now)[0];
+        Assert.Equal(("current", new FleetLastKnown(new("0.1.0", now.AddSeconds(-120)), null)), (mixed.Health!.UpdateState!.Value, mixed.LastKnown));
+    }
+
+    // #9050 review: a later page recomputes lastKnown from the health the snapshot held, using the current read only as a gate,
+    // so a different record seen between pages cannot change it.
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Held_pages_keep_the_snapshot_last_known_when_a_different_record_verifies_later()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        var health = new MachineHealth(new("0.1.0", time.GetUtcNow().AddSeconds(-55)), null);
+        roster.Machines = BigFleet().Select(m => m with
+        { HasRegistryRecord = true, Order = ("0123456789abcdef", 1, time.GetUtcNow()), HealthReader = () => health }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var cursor = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        health = new MachineHealth(new("0.2.0-a-much-longer-version-than-the-page-was-sized-for", time.GetUtcNow().AddSeconds(-58)), null);
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.All((await List(op, chan, Next(cursor))).GetProperty("machines").EnumerateArray(), m =>
+            Assert.Equal("0.1.0", m.GetProperty("lastKnown").GetProperty("hostVersion").GetProperty("value").GetString()));
     }
 
     [Fact]

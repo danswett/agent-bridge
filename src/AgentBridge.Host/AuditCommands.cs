@@ -103,7 +103,7 @@ public static class AuditCommands
                 var terminated = true;
                 if (length > 0) { stream.Seek(-1, SeekOrigin.End); terminated = stream.ReadByte() == '\n'; stream.Position = 0; }
                 var held = known.GetValueOrDefault(name);
-                if (terminated && Extend(stream, length, held, name) is { } prefix)
+                if (terminated && Extend(stream, length, held, name, seen.Handle(name)) is { } prefix)
                 {
                     kept[name] = prefix;
                     foreach (var line in prefix.Lines) { Emit(line); }
@@ -132,6 +132,17 @@ public static class AuditCommands
                 PrefixOrder.Remove(key);
                 if (PrefixOrder.Count >= 64) { Prefixes.Remove(PrefixOrder[0]); PrefixOrder.RemoveAt(0); }
                 PrefixOrder.Add(key);
+                // The snapshot may be older than a prefix this host's append advanced after it was taken: that longer prefix of
+                // the same file stays, and so does one for a day the snapshot did not see (Copilot on #10750, #10754).
+                if (Prefixes.TryGetValue(key, out var current))
+                {
+                    foreach (var (day, prefix) in current)
+                    {
+                        if (kept.TryGetValue(day, out var mine) ? mine.Id == prefix.Id && (mine.Stamped < prefix.Stamped
+                                || mine.Stamped == prefix.Stamped && mine.Changed == prefix.Changed && mine.Length < prefix.Length)
+                            : !seen.Exists(day) && File.Exists(Path.Combine(folder, day))) { kept[day] = prefix; }
+                    }
+                }
                 Prefixes[key] = kept.ToImmutable();
             }
             return 0;
@@ -159,10 +170,15 @@ public static class AuditCommands
 
     // Every launch confirmation and launch intent loads the whole projection, and re-parsing every retained day made each
     // one cost O(history), past the two seconds a writer waits for the lock. So, as the chain memo does, a read remembers
-    // per day file what the lines up to its final LF parsed to, bound to the SHA-256 of exactly those bytes. A later read
-    // hashes that prefix and parses only what follows; changed, shorter or torn files are read from the first byte as
-    // before, so the rows, errors and verdict are exactly a cold read's. Rows are immutable records; callers get new lists.
-    sealed record Prefix(long Length, byte[] Sha256, ImmutableArray<Parsed> Lines, int Count);
+    // per day file what the lines up to its final LF parsed to, and a later read parses only what follows; changed, shorter,
+    // replaced or torn files are read from the first byte as before, so the rows, errors and verdict are exactly a cold read's.
+    // Rows are immutable records; callers get new lists. #10743: the prefix was trusted only after re-hashing it, one pass
+    // over the whole history (~60 MB) on every fleet end and, under the audit lock, every launch intent. It is now trusted
+    // by the chain memo's rule, through the same AgentAuditLog.Stamp: only while the day is unchanged since it was stamped
+    // (same file, length and change time, its last remembered line byte-identical). Growth alone is never trusted: this
+    // host's own append carries the stamp forward (Advance, under the lock), and any other change reads the day whole. An
+    // unreadable stamp is never trusted. Stamped is the length the stamp was taken at; Length is how far lines were parsed.
+    sealed record Prefix(long Length, byte[] Tail, string Id, string Changed, long Stamped, ImmutableArray<Parsed> Lines, int Count);
     static readonly Dictionary<string, ImmutableDictionary<string, Prefix>> Prefixes = new(StringComparer.Ordinal);
     static readonly List<string> PrefixOrder = [];
     internal static void ForgetPrefixes(string folder)
@@ -171,33 +187,48 @@ public static class AuditCommands
         lock (Prefixes) { Prefixes.Remove(key); PrefixOrder.Remove(key); }
     }
 
-    // A file that ends in LF, read from its remembered prefix when that still hashes the same. Null: read it whole.
-    static Prefix? Extend(Stream stream, long length, Prefix? held, string name)
+    // Called by AgentAuditLog under the append lock once it has appended to a day: a prefix that described the day just
+    // before that write (before, at length) now describes the day as written; any other prefix of that day is dropped.
+    internal static void Advance(string folder, string name, (string Id, string Changed) before, long length, (string Id, string Changed)? after, long written)
+    {
+        var key = Path.GetFullPath(folder);
+        lock (Prefixes)
+        {
+            if (!Prefixes.TryGetValue(key, out var days) || !days.TryGetValue(name, out var held)) { return; }
+            Prefixes[key] = after is { } now && held.Id == before.Id && held.Changed == before.Changed && held.Stamped == length
+                ? days.SetItem(name, held with { Changed = now.Changed, Stamped = written }) : days.Remove(name);
+        }
+    }
+
+    // A file that ends in LF, read from its remembered prefix when that is still the same file's. Null: read it whole.
+    static Prefix? Extend(Stream stream, long length, Prefix? held, string name, Microsoft.Win32.SafeHandles.SafeFileHandle? handle)
     {
         try
         {
             stream.Position = 0;
             // An LF byte is a line end only in UTF-8: a UTF-16 or UTF-32 byte-order mark keeps the whole-file read.
             if (length == 0 || stream.ReadByte() is 0x00 or 0xFE or 0xFF) { return null; }
-            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            // Without an identity and change time nothing can be trusted later: read whole, as a cold read does. The stamp is the
+            // live file's, taken with its live length (twice, so an append in between is never paired with the wrong length): a
+            // prefix advanced by an append made after this snapshot was taken is still this file's, unchanged since, and the
+            // snapshot's bytes are a prefix of it (#10754 review).
+            if (handle is null || AgentAuditLog.Stamp(handle) is not { } stamp) { return null; }
+            var live = RandomAccess.GetLength(handle);
+            if (AgentAuditLog.Stamp(handle) != stamp || live < length) { return null; }
+            var (id, changed) = stamp;
             var lines = ImmutableArray.CreateBuilder<Parsed>();
             var (from, number) = (0L, 0);
-            if (held is not null && held.Length <= length)
+            if (held is not null && held.Id == id && held.Stamped == live && held.Changed == changed && held.Length <= length
+                && AgentAuditLog.LastLine(stream, held.Length).AsSpan().SequenceEqual(held.Tail))
             {
-                stream.Position = 0;
-                new AgentAuditLog.Window(stream, held.Length, sha).CopyTo(Stream.Null);
-                if (sha.GetCurrentHash().AsSpan().SequenceEqual(held.Sha256))
-                {
-                    if (held.Length == length) { return held; }
-                    (from, number) = (held.Length, held.Count);
-                    lines.AddRange(held.Lines);
-                }
-                else { sha.GetHashAndReset(); }
+                if (held.Length == length) { return held; }
+                (from, number) = (held.Length, held.Count);
+                lines.AddRange(held.Lines);
             }
             stream.Position = from;
             // As the whole-file read: a byte-order mark is detected only at the file's start, and every later window starts just past an LF.
-            using (var reader = from == 0 ? new StreamReader(new AgentAuditLog.Window(stream, length, sha), new UTF8Encoding(false, true))
-                : new StreamReader(new AgentAuditLog.Window(stream, length - from, sha), new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false))
+            using (var reader = from == 0 ? new StreamReader(new AgentAuditLog.Window(stream, length, null), new UTF8Encoding(false, true))
+                : new StreamReader(new AgentAuditLog.Window(stream, length - from, null), new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false))
             {
                 while (reader.ReadLine() is { } raw)
                 {
@@ -206,7 +237,7 @@ public static class AuditCommands
                     if (line.Row is not null || line.Error is not null) { lines.Add(line); }
                 }
             }
-            return new(length, sha.GetHashAndReset(), lines.ToImmutable(), number);
+            return new(length, AgentAuditLog.LastLine(stream, length), id, changed, live, lines.ToImmutable(), number);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException) { return null; }
     }

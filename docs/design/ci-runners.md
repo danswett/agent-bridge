@@ -77,6 +77,12 @@ main_green stays pending, which the CI lane's merge-to-validated measurements sh
 than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
 runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
 
+**`ab-ci-linux-light` (`AB_CI_LINUX_LIGHT_LABEL`, Dec 21).** With that repository variable exactly `true`, the same three jobs, in
+the same cases, ask for `[self-hosted, linux, x64, ab-ci-linux-light]` instead of `ab-ci-linux`. SRE gives that label to Linux
+runners that must take no product shard (WSL runners, whose Ubuntu shards timed out) as well as to the `ab-ci-linux` ones, so
+the light jobs spread over both while product shards stay where they were. Set it only after a runner carries the label: until then
+a main push's light jobs would wait for one. Unset or any other value is the routing above; the kill switch above still applies.
+
 ### Main's Linux jobs on ab-ci-linux (AB_CI_MAIN_LINUX)
 
 `AB_CI_LINUX_PRODUCT` was one switch for two things: pull requests' Ubuntu shards on this pool, and a main push's use of
@@ -141,6 +147,12 @@ hosted jobs). The check holds only with at least 3 `ab-ci-pr` runners online and
 `ab-ci-pr` runner (one it held back would take a waiting shard at once and overload its VM), reads the 100 newest dispatches
 with the run token, and holds nothing when that read fails. A dispatch the plan job refuses (`Release none`) holds nothing. The summary's fallback reason is then `none (a release is in flight: every Windows shard waits
 for ab-ci-pr)`. Pushes are unchanged.
+
+**Pool wait (`AB_CI_PR_POOL_WAIT`).** Set to `true`, the same hold applies with no release in flight: under the same guards
+(3 `ab-ci-pr` runners online, the cap admitting every idle one) a pull request's Windows shards all wait for `ab-ci-pr`
+rather than spill to hosted `windows-latest`, whose queue can run an hour while `ab-ci-pr` turns over in minutes. It skips the
+dispatch read; the fallback reason is `none (AB_CI_PR_POOL_WAIT: every Windows shard waits for ab-ci-pr)`. Only exactly `true` (case-sensitive) turns it on; unset or any
+other value, `TRUE` included, is off. Revert: unset it.
 
 **Pull-request product parallelism (`AB_CI_PR_MAX_PARALLEL`).** A pull request runs at most 7 product shards at once, self-hosted
 and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7

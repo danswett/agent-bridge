@@ -18,7 +18,14 @@ public sealed partial class MainViewModel
     public ObservableCollection<GroupHeader> TrailingGroupHeaders { get; } = [];
     public bool HasTrailingGroupHeaders => TrailingGroupHeaders.Count > 0;
 
-    public void SetGroupCollapsed(string id, bool collapsed) { Order.SetGroupCollapsed(id, collapsed); Refold(); }
+    public void SetGroupCollapsed(string id, bool collapsed)
+    {
+        if (!HasGroup(id)) { return; }
+        Order.SetGroupCollapsed(id, collapsed);
+        Refold();
+    }
+
+    bool HasGroup(string id) => Order.Groups.Items.Any(g => g.Id == id);
 
     // A group folded or unfolded, or the open session in a folded one changing: rows come and go, and Most recent's holds stand.
     void Refold() => Rearrange(chosen: Order.Sort != SessionSort.Recent);
@@ -30,7 +37,13 @@ public sealed partial class MainViewModel
         return id;
     }
 
-    public void RenameGroup(string id, string name) { Order.Groups.Rename(id, name); Rearrange(chosen: true); }
+    // A header an account switch left drawn names a group the new account's order lacks: nothing to rename.
+    public void RenameGroup(string id, string name)
+    {
+        if (!HasGroup(id)) { return; }
+        Order.Groups.Rename(id, name);
+        Rearrange(chosen: true);
+    }
     public void DeleteGroup(string id) { Order.Groups.Delete(id); Rearrange(chosen: true); }
     public void MoveToGroup(SessionCardViewModel card, string id) { Order.Groups.SetGroup(KeyOf(card), id); Rearrange(chosen: true); }
     public void RemoveFromGroup(SessionCardViewModel card) { Order.Groups.SetGroup(KeyOf(card), null); Rearrange(chosen: true); }
@@ -38,6 +51,7 @@ public sealed partial class MainViewModel
     // Why a group can't take this name, in words for a dialog; null when it can. except: the group being renamed.
     public string? GroupNameProblem(string name, string? except = null)
     {
+        if (except is not null && !HasGroup(except)) { return "This group no longer exists."; }
         try { Order.Groups.ValidateName(name, except); return null; }
         catch (ArgumentException e) { return e.Message; }
     }
@@ -163,6 +177,8 @@ public sealed partial class MainViewModel
             var row = focusedRow;
             Raise();
             Refold();
+            // The ended rows' clocks count only while shown (SweepChange): the timer is re-armed for them.
+            Due();
             // The focused row folds away with its group: the group's header takes focus.
             if (row is not null && byId.ContainsValue(row) && !Sessions.Contains(row) && Order.Groups.GroupOf(KeyOf(row)) is { } id) { FocusHeader(id, ""); }
         }
@@ -306,6 +322,7 @@ public sealed partial class MainViewModel
         {
             releasing = false;
             if (Order.Sort == SessionSort.Recent && !Held) { Rearrange(); }
+            roaming?.Release();
         });
     }
 
@@ -340,6 +357,7 @@ public sealed partial class MainViewModel
         recent ??= new RecentBatch(Time);
         var a = recent.Arrange(Arranged(), sort, Held, fresh: chosen);
         recentDue = recent.Wait is { } wait ? Time.GetUtcNow() + wait : null;
+        if (recentDue is not null) { Due(); }
         var (want, waiting) = Sectioned(a);
         if (want.Count > 0 || Groups.Count > 0) { WantsNewFocus = false; }
         if (rowFocus is { } target && !want.Contains(target)) { ClearRowFocus(); }
@@ -436,8 +454,10 @@ public sealed partial class MainViewModel
     }
 
     // A header's press says whether the group is now to show its rows. The header is drawn again, so it keeps the focus it had.
+    // A header drawn before an account switch can outlive its group while the list is held: its press does nothing.
     void ShowGroup(string id, bool show)
     {
+        if (!HasGroup(id)) { return; }
         Order.SetGroupCollapsed(id, !show);
         FocusHeader(id, "");
     }
@@ -524,16 +544,19 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
         return main.Refocus(card, $"Moved to {main.Groups.FirstOrDefault(g => g.Id == id)?.Name}");
     }
     public void RemoveFromGroup() => main.RemoveFromGroup(card);
+    // The order account a New group dialog opened under (SessionOrder.Account); NewGroupProblem and NewGroup take it back.
+    public string? OrderAccount => main.Order.Account;
     // Why a new group can't be made with this name, in words for the dialog; null when it can.
-    public string? NewGroupProblem(string name)
+    public string? NewGroupProblem(string name, string? account)
     {
         if (!main.AllCards.Contains(card)) { return "This session is no longer available."; }
+        if (main.Order.Account != account) { return "The session list switched accounts; open New group again."; }
         return main.Groups.Count >= 32 ? "At most 32 groups can be kept." : main.GroupNameProblem(name);
     }
     // Makes the group and moves this session into it; throws ArgumentException for a name NewGroupProblem refuses.
-    public string NewGroup(string name)
+    public string NewGroup(string name, string? account)
     {
-        if (NewGroupProblem(name) is { } problem) { throw new ArgumentException(problem, nameof(name)); }
+        if (NewGroupProblem(name, account) is { } problem) { throw new ArgumentException(problem, nameof(name)); }
         var id = main.CreateGroup(name);
         main.MoveToGroup(card, id);
         return id;

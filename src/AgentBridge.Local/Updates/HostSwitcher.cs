@@ -25,6 +25,9 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // The new host proves itself within this, or the previous version is started again.
     public static readonly TimeSpan ProofWithin = TimeSpan.FromSeconds(20);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(50);
+    // Where the two host calls are made: never on the sequence itself, which a call that does not return would hold past
+    // both deadlines (#9510, Q35). The tests make them on threads they count, so the fake clock waits for each to land.
+    public Action<Action> Calls { get; init; } = call => ThreadPool.QueueUserWorkItem(_ => call());
 
     public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
     {
@@ -35,11 +38,12 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
         // could not take the failed-proof count would end and start its host on every look.
-        if (write(state, trial ? state.OnTrial(to) : state) is not { } recorded)
+        // A host put back on current is named as owing its proof until it gives it, so a run cut short still leaves that said.
+        if (write(state, trial ? state.OnTrial(to) : state with { Unproven = profile }) is not { } recorded)
         { return Said(SwitchResult.Unfinished, state, $"the record could not be written, so nothing was done to {profile}'s host", null, false, null); }
 
         var forced = false;
-        DateTimeOffset? gone = null;
+        long? gone = null;
         HostSeen? started;
         if (old is not null && Reconcile.SameFolder(old.Folder, to.Folder) && hosts.Alive(old.Pid, old.Started))
         {
@@ -50,10 +54,13 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         {
             if (old is not null && hosts.Alive(old.Pid, old.Started))
             {
-                var asked = time.GetUtcNow();
+                // Elapsed time, never the wall clock: a clock set back or forward must not move either deadline (#9510).
+                var asked = time.GetTimestamp();
                 using var asking = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                _ = AskAsync(old, asking.Token);
-                while (hosts.Alive(old.Pid, old.Started) && HandOver - (time.GetUtcNow() - asked) is { } left && left > TimeSpan.Zero)
+                // The clock runs from before the ask, and the host is watched while the ask is made: one that leaves while
+                // the ask still blocks is gone from then, not from when the ask returns (#9510).
+                _ = Off(() => AskAsync(old, asking.Token));
+                while (hosts.Alive(old.Pid, old.Started) && HandOver - time.GetElapsedTime(asked) is { } left && left > TimeSpan.Zero)
                 { await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false); }
                 asking.Cancel();
                 if (hosts.Alive(old.Pid, old.Started))
@@ -67,29 +74,31 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                     }
                 }
             }
-            gone = time.GetUtcNow();
+            gone = time.GetTimestamp();
             started = hosts.Start(profile, to);
         }
 
         Proof? proof = null;
-        var since = time.GetUtcNow();
-        while (started is not null && hosts.Alive(started.Pid, started.Started) && ProofWithin - (time.GetUtcNow() - since) is { } left && left > TimeSpan.Zero)
+        var since = time.GetTimestamp();
+        while (started is not null && hosts.Alive(started.Pid, started.Started) && ProofWithin - time.GetElapsedTime(since) is { } left && left > TimeSpan.Zero)
         {
             proof = await ReadAsync(started, left, ct).ConfigureAwait(false) ?? proof;
             if (proof is { Serving: true }) { break; }
-            left = ProofWithin - (time.GetUtcNow() - since);
+            left = ProofWithin - time.GetElapsedTime(since);
             if (left > TimeSpan.Zero) { await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false); }
         }
 
-        if (proof is { Serving: true })
+        // A proof counts only from a host that still runs once it is read: one that exited during the read proved
+        // nothing (#9510, Q35).
+        if (proof is { Serving: true } && hosts.Alive(started!.Pid, started.Started))
         {
-            TimeSpan? away = gone is { } wentAt ? time.GetUtcNow() - wentAt : null;
+            TimeSpan? away = gone is { } wentAt ? time.GetElapsedTime(wentAt) : null;
             var relay = proof.RelayConnected ? "" : "; the relay is not connected yet";
             var unresolved = proof.Unresolved.Count == 0 ? "" : $"; not re-attached: {string.Join(", ", proof.Unresolved)}";
-            if (!trial) { return Said(SwitchResult.Switched, recorded, $"{profile}'s host is on {to.Version}{relay}{unresolved}", away, forced, proof); }
             // One write: until it lands the machine is on the old version with a release on trial, after it on the new.
-            return write(recorded, recorded with { Current = to, Previous = state.Current, Pending = null }) is { } committed
-                ? Said(SwitchResult.Switched, committed, $"updated to {to.Version}{relay}{unresolved}", away, forced, proof)
+            var proven = (trial ? recorded with { Current = to, Previous = state.Current, Pending = null } : recorded) with { Unproven = Reconcile.SameProfile(recorded.Unproven, profile) ? null : recorded.Unproven };
+            return write(recorded, proven) is { } committed
+                ? Said(SwitchResult.Switched, committed, (trial ? $"updated to {to.Version}" : $"{profile}'s host is on {to.Version}") + relay + unresolved, away, forced, proof)
                 : Said(SwitchResult.Unfinished, recorded, $"{to.Version} is serving but the record could not be written; the next look reads its proof again", away, forced, proof);
         }
 
@@ -103,20 +112,23 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             // look finds this host on the pending folder and reads its proof again.
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and could not be ended (pid {started.Pid}); the next look tries again", null, forced, proof);
         }
-        // The version that worked comes back before anything is written: the host being away is what a person sees.
+        // The version that worked comes back before anything is written: the host being away is what a person sees. It
+        // counts as back only while it runs: one that exits at once leaves no host at all (#9510, Q35).
         var returned = hosts.Start(profile, back);
-        TimeSpan? down = gone is { } at ? time.GetUtcNow() - at : null;
+        var isBack = returned is not null && hosts.Alive(returned.Pid, returned.Started);
+        TimeSpan? down = gone is { } at ? time.GetElapsedTime(at) : null;
         // Returned only when both happened: the previous host runs and the count is on disk. A count that is not written
         // would let every look try the release again without end, so that is said and left to the next look.
         var counted = write(recorded, recorded.WithFailedProof(to.Version, time.GetUtcNow()));
         var failed = $"could not switch to {to.Version}: its host {why}. ";
-        var running = returned is not null ? $"Still on {back.Version}, which was started again"
+        var running = isBack ? $"Still on {back.Version}, which was started again"
+            : returned is not null ? $"{back.Version} was started again but exited at once; the next look starts it"
             : $"{back.Version} could not be started again either; the next look starts it";
         if (counted is null)
         {
             return Said(SwitchResult.Unfinished, recorded, failed + running + "; the failed proof could not be counted, so the next look tries again", down, forced, proof);
         }
-        return Said(returned is not null ? SwitchResult.Returned : SwitchResult.Unfinished, counted, failed + running
+        return Said(isBack ? SwitchResult.Returned : SwitchResult.Unfinished, counted, failed + running
             + $" (failed proof {counted.FailedProofsOf(to.Version, time.GetUtcNow())} of {InstallState.FailedProofLimit})", down, forced, proof);
     }
 
@@ -136,7 +148,14 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // One read, bounded by what is left of the 20 s. A read that fails or hangs is "no proof yet".
     async Task<Proof?> ReadAsync(HostSeen host, TimeSpan left, CancellationToken ct)
     {
-        try { return await hosts.ReadProof(host, ct).WaitAsync(left, time, ct).ConfigureAwait(false); }
+        try { return await Off(() => hosts.ReadProof(host, ct)).Unwrap().WaitAsync(left, time, ct).ConfigureAwait(false); }
         catch (Exception e) when (e is not OutOfMemoryException && !ct.IsCancellationRequested) { return null; }
+    }
+
+    Task<T> Off<T>(Func<T> call)
+    {
+        var made = new TaskCompletionSource<T>();
+        Calls(() => { try { made.SetResult(call()); } catch (Exception e) { made.SetException(e); } });
+        return made.Task;
     }
 }

@@ -92,6 +92,34 @@ public sealed class PackageProcessesTests
         }
         finally { Directory.Delete(install, recursive: true); }
     }
+
+    // #10773: the root entry that started the updating app stays running beside it; it is that app's launcher, not another app.
+    [Fact]
+    public void The_root_entry_that_launched_the_updating_app_is_not_another_app_but_any_other_still_is()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "AgentBridge.exe");
+            var started = DateTimeOffset.UnixEpoch.AddHours(1);
+            PackageProcesses.Observed root = new(8688, "AgentBridge", image, $"\"{image}\" --background") { StartedAt = started };
+            var own = Process(9392, "AgentBridge", "--background") with { Image = Path.Combine(current, "AgentBridge.exe") };
+
+            Assert.Empty(PackageProcesses.Apps(current, 9392, [root, own], launcher: (8688, started)));
+            // A second real app of the profile still refuses.
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own, own with { Pid = 9500 }], launcher: (8688, started)));
+            // A root entry that started another (older) app, or whose pid was since given to another process, still refuses.
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own], launcher: (7000, started)));
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own], launcher: (8688, started.AddSeconds(-5))));
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root, own], launcher: null));
+            // Only a stable root entry is a launcher: a payload app that started this one is another app.
+            Assert.Equal(["default"], PackageProcesses.Apps(current, 9392, [root with { Image = Path.Combine(current, "AgentBridge.exe") }, own], launcher: (8688, started)));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
     [Fact]
     public void The_installations_other_apps_are_read_by_profile_and_one_that_cannot_be_asked_is_null()
     {
@@ -271,6 +299,30 @@ public sealed class PackageProcessesTests
         Assert.Empty(HostManager.HostsFromApp(Root, [keeper]));
         Assert.Equal([20], NativeHostProcesses.Keepers(Root, [keeper, keeper with { Pid = 21, Image = Path.Combine(Root + "-other", "agent-bridge-host.exe") },
             keeper with { Pid = 22, CommandLine = "\"agent-bridge-host.exe\" serve --profile keeper" }]).Select(p => p.Pid));
+    }
+
+    // Velopack's apply ends every process under the root (#10398), so the install waits for keepers in current\ and sibling slots alike.
+    [Fact]
+    public void A_keeper_running_from_current_or_a_sibling_slot_blocks_an_install_from_a_slot()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "abp-keepers-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(Path.Combine(root, "slots", "a"));
+        File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+        try
+        {
+            NativeHostProcesses.Observed Keeper(int pid, params string[] folder) =>
+                new(pid, Path.Combine([root, .. folder, "agent-bridge-host.exe"]), "\"agent-bridge-host.exe\" keeper --profile work", DateTimeOffset.UnixEpoch);
+            Assert.Equal([1, 2, 3], HostManager.KeepersUnderRoot(Path.Combine(root, "slots", "a"),
+                [Keeper(1, "slots", "a"), Keeper(2, "slots", "b"), Keeper(3, "current"), Keeper(4) with { Image = Path.Combine(root + "-other", "current", "agent-bridge-host.exe") }]));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void An_installation_root_that_cannot_be_read_refuses_the_install_rather_than_counting_no_keepers()
+    {
+        var busy = Assert.Throws<HostBusyException>(() => HostManager.KeepersUnderRoot(Root, [], _ => throw new UnauthorizedAccessException("denied")));
+        Assert.Contains("nothing was installed", busy.Message);
     }
 
     [Fact]

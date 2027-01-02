@@ -1,5 +1,11 @@
 # Update coordinator feasibility and slot contract
 
+**Superseded by [#8400](https://github.com/danswett/agent-bridge/issues/8400) (owner decision D1 on
+[#8397](https://github.com/danswett/agent-bridge/issues/8397), Dec 18, 2026: "Yes, one layout").** Every
+machine gets one layout and there is no setting that turns it on or off. The `SlotActivation`
+setting, the Settings switch and `hostw slots on|off` described below are removed by #8400, which is
+not built yet; until it lands they ship as described. Nothing below is a plan to turn slots on.
+
 Follow-up: https://github.com/danswett/agent-bridge/issues/2869.
 
 The [product-only two-machine upgrade/recovery matrix](../parity-checklist.md#product-only-two-machine-upgrade-and-recovery-acceptance-planned)
@@ -115,7 +121,7 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   `current\`, calls the same two methods, so it has the same guard and refusals; `status` prints on or off, the
   install root and the active slot. Exit 0 done, 4 refused (nothing written), 2 usage, 1 failed, 3 off but a running host was not
   restarted onto current (hostw is not the app, so the host refuses its restart; the host moves at its next restart). In hostw because
-  the host does not carry App.Core; hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
+  hostw joins its parent's console, and a pipe makes PowerShell wait for the exit code.
   While it runs it is a launcher to `PackageProcesses.StateHolder` (it writes installation state); the host's verb
   classifier (`NativeHostProcesses`) never sees it, as it reads only `agent-bridge-host` processes.
 

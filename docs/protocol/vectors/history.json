@@ -28,6 +28,13 @@
             "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
             "limit": 50
           }
+        },
+        {
+          "name": "the-newest-page-with-its-replies",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "replies": true
+          }
         }
       ],
       "refused": [
@@ -251,6 +258,64 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "PlanEntry": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "in-progress",
+          "json": {
+            "content": "Fix the parser",
+            "priority": "medium",
+            "status": "inProgress"
+          }
+        },
+        {
+          "name": "only-its-content",
+          "json": {
+            "content": "Tidy up"
+          }
+        },
+        {
+          "name": "an-unknown-status-or-priority-reads-as-unknown",
+          "json": {
+            "content": "Ship it",
+            "priority": "urgent",
+            "status": "blocked"
+          },
+          "reads": {
+            "content": "Ship it",
+            "priority": "unknown",
+            "status": "unknown"
+          }
+        },
+        {
+          "name": "missing-content",
+          "json": {
+            "priority": "medium",
+            "status": "inProgress"
+          },
+          "reads": {
+            "content": "",
+            "priority": "medium",
+            "status": "inProgress"
+          }
+        },
+        {
+          "name": "wrong-type-content",
+          "json": {
+            "content": 42,
+            "priority": "medium",
+            "status": "inProgress"
+          },
+          "reads": {
+            "content": "",
+            "priority": "medium",
+            "status": "inProgress"
+          }
+        }
+      ],
+      "refused": []
     },
     "HistoryPart": {
       "direction": "host",
@@ -620,6 +685,31 @@
               "askedAt": "2026-10-28T04:22:43.182Z"
             },
             "outcome": "unknown"
+          }
+        },
+        {
+          "name": "a-plan",
+          "json": {
+            "id": "Fi8Uj2Aq5Vb9Cy3M.0",
+            "kind": "plan",
+            "at": "2026-10-28T04:22:43.182Z",
+            "plan": [
+              {
+                "content": "Read the failing test",
+                "priority": "high",
+                "status": "completed"
+              },
+              {
+                "content": "Fix the parser",
+                "priority": "medium",
+                "status": "inProgress"
+              },
+              {
+                "content": "Run the suite",
+                "priority": "low",
+                "status": "pending"
+              }
+            ]
           }
         },
         {
@@ -1737,6 +1827,103 @@
           }
         },
         {
+          "name": "the-newest-page-with-its-replies",
+          "json": {
+            "turns": [
+              {
+                "id": "Zp1Lr0aH2cQ8sV3n",
+                "at": "2026-10-28T04:25:43.182Z",
+                "prompt": {
+                  "text": "[Scheduled prompt #4] Check CI and report.",
+                  "from": "schedule",
+                  "label": "4"
+                },
+                "parts": [
+                  {
+                    "id": "Zp1Lr0aH2cQ8sV3n.0",
+                    "kind": "response",
+                    "at": "2026-10-28T04:25:43.182Z",
+                    "text": "All **47** tests pass."
+                  }
+                ]
+              }
+            ],
+            "start": {
+              "at": "2026-10-28T04:22:43.182Z"
+            },
+            "replyCount": 1,
+            "lastReply": "cmVwbHk",
+            "lastReplyTurn": "Zp1Lr0aH2cQ8sV3n"
+          }
+        },
+        {
+          "name": "a-recorded-reply-the-page-does-not-show",
+          "json": {
+            "turns": [
+              {
+                "id": "Zp1Lr0aH2cQ8sV3n",
+                "at": "2026-10-28T04:25:43.182Z",
+                "prompt": {
+                  "text": "[Scheduled prompt #4] Check CI and report.",
+                  "from": "schedule",
+                  "label": "4"
+                },
+                "parts": [
+                  {
+                    "id": "Zp1Lr0aH2cQ8sV3n.0",
+                    "kind": "response",
+                    "at": "2026-10-28T04:25:43.182Z",
+                    "text": "All **47** tests pass."
+                  }
+                ]
+              }
+            ],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 7,
+            "lastReply": "cmVwbHk"
+          }
+        },
+        {
+          "name": "a-reply-count-that-is-not-a-number",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": "3"
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA"
+          }
+        },
+        {
+          "name": "a-last-reply-turn-that-is-not-text",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3,
+            "lastReplyTurn": 4
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3
+          }
+        },
+        {
+          "name": "a-last-reply-that-is-not-text",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3,
+            "lastReply": 5
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3
+          }
+        },
+        {
           "name": "partial",
           "json": {
             "turns": [
@@ -2386,5 +2573,14 @@
       "refused": []
     }
   },
-  "knownDifferences": []
+  "knownDifferences": [
+    {
+      "vector": "HistoryPart/a-plan",
+      "issue": 8288,
+      "differs": "pwa",
+      "step": "read",
+      "csharp": "reads it as a plan part with its latest entries",
+      "pwa": "reads the kind as unknown, which a view skips, until APPUI renders plans"
+    }
+  ]
 }

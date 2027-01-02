@@ -20,7 +20,29 @@ public static class Words
         return s < 10 ? "just now" : $"{Span(s)} ago";
     }
 
+    // When Ago(at, now) next reads differently (#7700): a timer waits until then, not a second.
+    public static DateTimeOffset NextChange(DateTimeOffset at, DateTimeOffset now)
+    {
+        var s = (long)Math.Floor((now - at).TotalSeconds);
+        if (s < 10) { return at.AddSeconds(10); }
+        if (s < 60) { return at.AddSeconds(s + 1); }
+        var m = s / 60;
+        if (m / 60 < 48) { return at.AddMinutes(m + 1); }
+        return at.AddDays(m / 60 / 24 + 1);
+    }
+
     public static string Duration(DateTimeOffset since, DateTimeOffset now) => Span(Math.Max(0, (long)Math.Floor((now - since).TotalSeconds)));
+
+    // When Duration(since, now) next reads differently (#7700): each second under a minute, unlike Ago's "just now".
+    public static DateTimeOffset NextDurationChange(DateTimeOffset since, DateTimeOffset now)
+    {
+        var s = (long)Math.Floor((now - since).TotalSeconds);
+        if (s < 0) { return since.AddSeconds(1); }
+        if (s < 60) { return since.AddSeconds(s + 1); }
+        var m = s / 60;
+        if (m / 60 < 48) { return since.AddMinutes(m + 1); }
+        return since.AddDays(m / 60 / 24 + 1);
+    }
 
     public static string Seconds(long s) => Span(Math.Max(0, s));
 
@@ -56,6 +78,17 @@ public static class Words
         if (m < 60) { return $"{m}m"; }
         var h = m / 60;
         return h < 48 ? $"{h}h" : $"{h / 24}d";
+    }
+
+    // When Age(at, now) next reads differently (#7700).
+    public static DateTimeOffset NextAgeChange(DateTimeOffset at, DateTimeOffset now)
+    {
+        var s = Math.Max(0, (long)Math.Floor((now - at).TotalSeconds));
+        if (s < 60) { return at.AddMinutes(1); }
+        var m = s / 60;
+        if (m < 60) { return at.AddMinutes(m + 1); }
+        var h = m / 60;
+        return h < 48 ? at.AddHours(h + 1) : at.AddDays(h / 24 + 1);
     }
 
     // A path or command cut in the middle to at most `most` characters, keeping its start and its

@@ -9,7 +9,8 @@ using Xunit;
 // initialize answer and system/init: those members are as the capture's findings give them from the raw lines.
 public sealed class ClaudeClientTests
 {
-    internal static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
+    // A bound for what must happen, never one a test waits out: generous enough for a loaded CI runner (#9655).
+    internal static readonly TimeSpan Within = TimeSpan.FromSeconds(30);
     internal const string Session = "00000000-0000-4000-8000-000000000001", A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
     internal sealed class FakeClaude : IAcpLines
     {
@@ -19,11 +20,15 @@ public sealed class ClaudeClientTests
         // Returns once every line said so far was handled: the client is back asking for the one after them.
         public async Task Handled() { for (var i = 0; Volatile.Read(ref asked) <= Volatile.Read(ref said) && i < 1000; i++) { await Task.Delay(5); } }
         public bool FailWrites; // the stream stays open but writes fail
+        public Exception? FailWith; // the write throws this, whatever it is
+        public volatile bool Holding; // a write reached Hold and waits there
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously); // completes as Holding is set
         public Task? Hold; // while set and not complete, a write waits here, holding the client's write lock
         public readonly List<string> Written = []; // every line the client wrote, in order
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
-            if (Hold is { } held) { await held; }
+            if (Hold is { } held) { Holding = true; Reached.TrySetResult(); await held; }
+            if (FailWith is { } thrown) { throw thrown; }
             if (FailWrites) { throw new IOException("write failed"); }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken
             lock (Written) { Written.Add(line); }
@@ -112,10 +117,6 @@ public sealed class ClaudeClientTests
     [Fact]
     public async Task A_user_message_is_written_as_the_captured_line_with_a_priority_only_when_one_is_given()
     {
-        // A write the stream refuses reaches the caller; the client itself stays open for the next one.
-        fake.FailWrites = true;
-        await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "lost", "later", default).WaitAsync(Within));
-        fake.FailWrites = false;
         await client.SendUserAsync(A, Session, "Reply with the single word LATER.", "later", default).WaitAsync(Within);
         Assert.Equal("""{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","session_id":"00000000-0000-4000-8000-000000000001","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"Reply with the single word LATER."}]},"priority":"later"}""", await fake.Next());
         // Text with quotes, line breaks and non-ASCII stays one line and reads back unchanged.
@@ -160,6 +161,25 @@ public sealed class ClaudeClientTests
             "request 33333333-3333-4333-8333-333333333333 can_use_tool Which colour?", $"result success False completed [{A},{B}] {Session}",
             $"result error_during_execution True aborted_tools [{B}] {Session}", $"result  False  [{B}] "], all);
     }
+    // #8493: an assistant line's tool call, as the runtime writes it before running the tool (a long Bash then streams nothing until its result).
+    internal static string ToolUse(string tool, string session = Session) =>
+        """{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_02","type":"message","role":"assistant","content":[{"type":"text","text":"Running it."},{"type":"tool_use","id":"TOOL","name":"Bash","input":{"command":"sleep 3600"}}]},"parent_tool_use_id":null,"session_id":"SESSION"}"""
+            .Replace("TOOL", tool).Replace("SESSION", session);
+    // #8493: every JSON line is activity, with the session it names and the tool calls it starts and finishes; a line that is not JSON is not.
+    [Fact]
+    public async Task Every_json_line_is_activity_naming_its_session_and_the_tool_calls_it_starts_and_finishes()
+    {
+        var heard = Channel.CreateUnbounded<string>();
+        client.Activity += a => heard.Writer.TryWrite($"{a.SessionId}|{string.Join(",", a.Started)}|{string.Join(",", a.Finished)}");
+        fake.Say("not json");
+        fake.Say(ToolUse("toolu_03"));
+        fake.Say(ToolResult("toolu_03", "accept", "config", session: "other"));
+        fake.Say("""{"type":"control_cancel_request","request_id":"r1"}""");
+        fake.Say(PassedOver[3]);
+        var all = new List<string>();
+        while (all.Count < 4) { all.Add(await heard.Reader.ReadAsync().AsTask().WaitAsync(Within)); }
+        Assert.Equal<string>([$"{Session}|toolu_03|", "other||toolu_03", "||", $"{Session}||"], all);
+    }
     // #7800: one stray line must not end a session. The lines after it are still read, and a pending request is still answered.
     [Theory]
     [InlineData("claude: a line that is not JSON")]
@@ -177,6 +197,20 @@ public sealed class ClaudeClientTests
         await client.SendUserAsync(A, Session, "still open", "later", default).WaitAsync(Within);
         Assert.Contains("still open", await fake.Next());
     }
+    [Fact] // #8377 review: a write its caller waited on that fails may have left part of a line, so a write queued behind it writes nothing.
+    public async Task A_failed_write_closes_the_client_and_a_write_queued_behind_it_writes_nothing()
+    {
+        var hold = new TaskCompletionSource();
+        fake.Hold = hold.Task;
+        var first = client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, default);
+        await fake.Reached.Task.WaitAsync(Within);
+        var queued = client.SendUserAsync(A, Session, "behind", "later", default);
+        fake.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        await Assert.ThrowsAsync<IOException>(() => first.WaitAsync(Within));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => queued.WaitAsync(Within));
+        Assert.True(await fake.Silent());
+    }
     [Fact]
     public async Task A_closed_stream_ends_the_read_and_fails_what_is_pending_and_every_later_write()
     {
@@ -185,7 +219,7 @@ public sealed class ClaudeClientTests
         fake.Close();
         await Assert.ThrowsAsync<IOException>(() => init.WaitAsync(Within));
         Assert.Equal("closed", await Seen());
-        await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "late", "later", default).WaitAsync(Within));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.SendUserAsync(A, Session, "late", "later", default).WaitAsync(Within));
         Assert.True(await fake.Silent() && !seen.Reader.TryPeek(out _));
     }
 }

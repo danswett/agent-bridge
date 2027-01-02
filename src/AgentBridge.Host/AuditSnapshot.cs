@@ -41,6 +41,7 @@ internal sealed class AuditSnapshot : IDisposable
     }
 
     internal IEnumerable<string> Days => days.Keys;
+    internal SafeFileHandle? Handle(string name) => days.TryGetValue(name, out var day) ? day.Handle : null;
     internal bool Exists(string name) => days.ContainsKey(name) || copies.ContainsKey(name);
     internal long Length(string name) => days.TryGetValue(name, out var day) ? day.Length
         : copies.TryGetValue(name, out var bytes) ? bytes.Length : throw new FileNotFoundException("not in the audit snapshot", name);

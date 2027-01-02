@@ -43,6 +43,8 @@ internal static class ConsoleKeyInput
         SubmitKey.Enter => Text("\r"),
         SubmitKey.Queue => [Key('\u0011', 0x51, 1, LeftCtrl), Key('\u0011', 0x51, 0, LeftCtrl)],
         SubmitKey.Tab => [Key('\t', 0x09, 1), Key('\t', 0x09, 0)],
+        // Codex's composer edits only on real keys (#8504): Ctrl+U deletes from the cursor to the line's start.
+        SubmitKey.Clear => [Key('\u0015', 0x55, 1, LeftCtrl), Key('\u0015', 0x55, 0, LeftCtrl)],
         _ => throw new ArgumentException("Unknown submit key; no keys are sent.", nameof(key)),
     };
 

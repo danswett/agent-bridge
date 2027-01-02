@@ -36,8 +36,11 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, PRESS_LIFETIME_S, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow, signBypass } from './transfer.js';
+import { sendChief } from './ui/make-chief.js';
 import { pinnedIdsFor } from './push-filters.js';
+import { holdersFrom, SeatReader } from './role-seats.js';
+import { replyAccount } from './reply-state.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
 import { Capabilities, PROTOCOL_VERSION } from './protocol.js';
 import { offlineMachines } from './ui/views.js';
@@ -57,6 +60,7 @@ import { UsageView } from './ui/usage-view.js';
 import { conceal, reveal, watchDisclosures, watchPresses } from './ui/motion.js';
 import { cameBack, watchFocusRing } from './ui/focus.js';
 import { whileVisible } from './ui/ticker.js';
+import { OrderRoaming, PULL_EVERY } from './order-roam-wire.js';
 import { RelayBlobs } from './blobs.js';
 import { recentTimings } from './timing.js';
 import { edgeSwipeBack, installedOnApple, markPlatform } from './platform.js';
@@ -555,6 +559,7 @@ async function startDemo() {
   demoUpdates.onChange(() => page.drawMachines());
   demoDiagnose?.onChange(() => page.drawMachines());
   fleet.onChange(() => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   $('machines').hidden = false;
   hosts.restoreTarget(page.routedHost ?? null);
   fleet.start();
@@ -891,9 +896,13 @@ function begin(account) {
     opened: (open) => reading.open(open),
     blobs: () => (connection.relay ? new RelayBlobs(connection.relay) : null),
     relayMax: () => connection.relay?.blobs?.max ?? 0,
-    // The account's other machines' sessions, each signed for when picked.
+    // The account's other machines' sessions, each signed for when picked: only, one machine's again (null when it hands none on);
+    // kept, from what this page keeps of it, never asked; onUpdate, each answer as it comes.
     transfers: (targetId) => ({
-      remotes: () => collectRemote({ connection, targetId, me: identity.deviceId, makeClient: (ch) => new HostClient(ch) }),
+      remotes: ({ only = null, kept = false, onUpdate } = {}) => {
+        const sources = page.transferSources(targetId, (hostId, machineName) => channelSource({ connection, hostId, machineName, makeClient: (ch) => new HostClient(ch) }), { only, kept });
+        return only && sources.length === 0 ? Promise.resolve(null) : collectRemote({ sources, onUpdate });
+      },
       sign: (remote, session) => signTransfer({ key: identity.key, deviceId: identity.deviceId, machinePublic: remote.key, session, to: targetId }),
     }),    // Folder-trust questions answered from here, each with a command this device signs for the
     // machine on the other end of its channel, whose key the handshake proved, and sent there.
@@ -904,6 +913,12 @@ function begin(account) {
           const key = hosts.route(targetId) ? hosts.link(targetId)?.channel?.hs?.remoteStatic : null;
           if (!key) { return Promise.reject(new Error(`not connected to ${name()}`)); }
           return signTrust({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), question, choice });
+        },
+        // #1008: the person's yes to Claude's Bypass Permissions warning, for the launch with this request.
+        signBypass: (request) => {
+          const key = hosts.route(targetId) ? hosts.link(targetId)?.channel?.hs?.remoteStatic : null;
+          if (!key) { return Promise.reject(new Error(`not connected to ${name()}`)); }
+          return signBypass({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), request });
         },
         answer: (data) => {
           const client = hosts.route(targetId)?.client;
@@ -918,6 +933,11 @@ function begin(account) {
       if (!key) { return Promise.reject(new Error(`not connected to ${hosts.nameOf(targetId) ?? 'that machine'}`)); }
       return signEscapedApproval({ key: identity.key, deviceId: identity.deviceId, machinePublic: new Uint8Array(key), session, question, shown, request, now });
     },
+    // #10503 S2: Make Chief, a person's press signed for that machine once its sheet is confirmed.
+    // Sent only on the session list's route, rechecked after signing (r5081519394), never on a channel of its own.
+    makeChief: (targetId) => (chiefSession) => sendChief({ op: AGENT_SWITCHES.op, route: () => hosts.route(targetId),
+      key: () => hosts.link(targetId)?.channel?.hs?.remoteStatic,
+      sign: (machinePublic) => signCommand({ key: identity.key, deviceId: identity.deviceId, machinePublic, action: AGENT_SWITCHES.op, args: { chiefSession }, lifetimeS: PRESS_LIFETIME_S }) }),
     status: (id) => fleet.status(id),
     facts: (id) => fleet.facts(id),
     forget: forgets,
@@ -1035,6 +1055,31 @@ function begin(account) {
     }, 500);
   });
 
+  // Who holds which role (#4977 R9, role-seats.js), so a successor takes its predecessor's row: read
+  // once connected, soon after a session not seen before arrives or one ends, and at most once a
+  // gap when a session already seen changes, which is how a seat claimed after a read is seen.
+  // Roles are this account's: another account signed in here keeps none of their places.
+  const seatAccount = replyAccount(account);
+  const seatReader = new SeatReader({
+    read: () => connection.relay?.seatRead() ?? Promise.resolve(null),
+    apply: (seats) => { page.order.setHolders(holdersFrom(seats, seatAccount)); page.view.render(); },
+    fail: () => feedbackDiagnostics.recordEvent('seats.read-failed'),
+  });
+  const seatsSeen = new Set();
+  hosts.sessions.onChange((c) => {
+    const id = c?.session?.id ?? c?.id;
+    if (c?.type === 'upsert') {
+      if (typeof id !== 'string') { return; }
+      if (seatsSeen.has(id)) { seatReader.later(); return; }
+      seatsSeen.add(id);
+      seatReader.soon();
+    } else if (c?.type === 'remove' || c?.type === 'synced') {
+      if (typeof id === 'string') { seatsSeen.add(id); }
+      seatReader.soon();
+    }
+  });
+  connection.on('state', ({ state }) => { if (state === 'connected') { seatReader.soon(); } });
+
   // The same for a machine forgotten from another of the account's devices: it leaves the
   // offline list without coming online.
   let lastKnown = null;
@@ -1048,8 +1093,32 @@ function begin(account) {
   // "last seen 5m ago" moves on with nothing else to redraw the list: every machine may be offline.
   // So does "checked 5m ago" under a machine's updates.
   whileVisible(() => {
-    if (connection.known?.length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
+    if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
   }, 30000);
+
+  // Your order roams (#759 S6p): off until switched on here; drawn only while the list is quiet.
+  const roamLine = $('order-roam-line');
+  // A sign-in after a relay-forced sign-out reuses this line: the last account's message goes (#8195 review).
+  roamLine.textContent = '';
+  roamLine.hidden = true;
+  const roaming = new OrderRoaming({
+    order: page.order,
+    account: replyAccount(connection.account),
+    kv: { get: kvGet, put: kvPut, delete: kvDelete },
+    quiet: () => page.view.quiet,
+    redraw: () => page.view.render(),
+    onStatus: (line) => { roamLine.textContent = line; roamLine.hidden = !line; },
+    onEnabled: (on) => { $('order-roam-on').checked = on; },
+  });
+  const roamWhere = () => {
+    const relay = connection.relay;
+    return { records: { get: (kind, id) => relay.recordGet(kind, id), put: (kind, id, v, body) => relay.recordPut(kind, id, v, body) }, identity, account: relay?.account ?? null };
+  };
+  page.view.onQuiet = () => roaming.release();
+  $('order-roam').hidden = !page.order.account;
+  $('order-roam-on').checked = roaming.enabled;
+  $('order-roam-on').onchange = () => { void roaming.setEnabled($('order-roam-on').checked).catch((e) => console.error(e)); };
+  whileVisible(() => { void roaming.tick().catch((e) => console.error(e)); }, PULL_EVERY);
 
   connection.on('presence', () => {
     const now = connection.known ? offlineNow() : null;
@@ -1062,12 +1131,16 @@ function begin(account) {
     forgets.reconcile(now ?? []);
   });
   connection.on('presence', () => page.drawMachines());
+  const undrawRoster = connection.on('registry', () => page.drawMachines());
   connection.on('log', (line) => {
     const code = line.startsWith('relay message: ') ? 'relay-message-error' : line.startsWith('undeliverable to ') ? 'relay-undeliverable' : 'transport-error';
     feedbackDiagnostics.recordLog(code);
     console.log(line);
   });
+  // Set by the sign-out below: a reconnect while roaming finishes must not redraw or roam again.
+  let signingOut = false;
   connection.on('state', ({ state, detail }) => {
+    if (signingOut) { return; }
     feedbackDiagnostics.recordEvent(`connection.${state}`);
     drawFeedbackAvailability();
     if (state === 'replaced') { $('replaced-text').textContent = detail; }
@@ -1075,10 +1148,10 @@ function begin(account) {
     switch (state) {
       // News, as reconnecting is: the strip shows on a phone, in plain words.
   case 'connecting': return setPill('Connecting…', 'busy');
-      case 'connected': page.refresh(); return setPill('Connected', 'ok');
+      case 'connected': page.refresh(); void roaming.connected(roamWhere()).catch((e) => console.error(e)); return setPill('Connected', 'ok');
       // A shown link still waiting to focus an answer is given up when the relay drops: the
       // machine's list will be another by the time it is back.
-      case 'reconnecting': if (linked?.shown) { setLinked(null); } page.refresh(); return setPill('Reconnecting…', 'warn');
+      case 'reconnecting': roaming.disconnected(); if (linked?.shown) { setLinked(null); } page.refresh(); return setPill('Reconnecting…', 'warn');
       case 'replaced': if (linked?.shown) { setLinked(null); } return setPill('Paused', 'warn');
       // Out of sight (connection.js): nobody reads the pill, and coming back connects at once.
       case 'resting': return undefined;
@@ -1087,10 +1160,13 @@ function begin(account) {
     }
   });
   connection.on('signed-out', () => {
+    // stop() below sends a last registry event: it must not redraw, and rearm, the cleared page.
+    undrawRoster();
     void sentImages.clear();
     // The account's sessions and remembered machine go with it; a reconnect within the
     // same sign-in keeps them, but a new sign-in may be a different account.
     setLinked(null);
+    void roaming.signedOut().catch((e) => console.error(e));
     hosts.forget();
     fleet.clear();
     forgets.clear();
@@ -1120,18 +1196,29 @@ function begin(account) {
   });
 
   $('signout').onclick = async () => {
-    await sentImages.clear();
-    connection.stop();
+    // A repeat click would find roaming already signed out and close the relay under the first.
+    if ($('signout').disabled) { return; }
+    $('signout').disabled = true;
+    // Nothing more reaches a machine or shows the account from here, before anything is awaited
+    // (#8195 review): the relay stays up only for roaming's own requests below.
+    signingOut = true;
     earlyLink = null;
     followLink = null;
     setLinked(null);
-    hosts.forget();
+    hosts.close();
     fleet.clear();
+    seatReader.stop();
     page.clear();
+    shell.setSignedIn(false);
+    for (const id of ['sessions', 'account', 'notify']) { $(id).hidden = true; }
     reading.stop();
     $('feedback').hidden = true;
     if (feedbackDialog.open) { feedbackDialog.close(); }
-    await accountStore.clear();
+    // Roaming fences itself at once but waits for a first create already sent, which needs the
+    // relay to answer (each request gives up in 30s): its key goes only once its own wrap is out.
+    // The sign-in is cleared meanwhile, so a reload during that wait stays signed out.
+    const roamed = roaming.signedOut().catch((e) => console.error(e)).then(() => connection.stop());
+    await Promise.all([accountStore.clear(), sentImages.clear(), roamed]);
     // Not for long: signing out must not wait on a service worker that isn't running.
     await Promise.race([Promise.all([notices.forget().catch(() => {}), dropKeptUsage()]), new Promise((r) => { setTimeout(r, 2000); })]);
     location.replace(location.pathname);

@@ -26,6 +26,8 @@
 //             after one that failed, kept until the next one is asked for.
 //   atLatest  the newest turns are held. False after the newest end was let go to keep within the
 //             limit (H6); open() brings them back.
+//   replies   { count, lastReply, lastTurn } the host's worded replies, its newest's record and the turn holding it, as its newest page said, or null
+//             from a host that does not offer sessions.history.replies (#9100).
 //   latest    activity.turn, the id of the session's latest turn: null from a host that says none,
 //             and then the live exchange is drawn after the history held, as v1-history.md says.
 //   partial   a held turn is unreadable or cut short, or the history ends where the host's reading
@@ -66,13 +68,29 @@ function skipped(counted, session) {
   if (!counted || !Number.isSafeInteger(n)) { return false; }
   return n - (session.status === 'idle' ? 1 : 0) > counted.turnCount + (counted.idle ? 0 : 1);
 }
-const adopt = (page, held) => ({
-  ...page, ...(held.live ? { live: held.live } : {}),
-  // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words.
-  parts: page.truncated || held.truncated || page.partsMore || held.partsMore ? page.parts
-    : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(p.live && page.parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), page.parts),
-  ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
-});
+// A page naming as its keeper does the replies an earlier page named as activity did (its turn no longer activity's) keeps each name, by
+// its place among the turn's replies; with none in the live one's place, the live words go with its name (#10719 review, Q35 R2).
+function keeperNamed(page, held) {
+  const named = held.parts.filter((p) => p.kind === 'response' && p.at).map((p) => p.id);
+  if (!page.wireId || page.activityNamed || !named.length) { return { parts: page.parts, live: held.live }; }
+  let k = 0;
+  const parts = page.parts.map((p) => (p.kind === 'response' && k < named.length ? { ...p, id: named[k++] } : p));
+  if (!named.includes(held.live?.responseId) || parts.some((p) => p.id === held.live.responseId)) { return { parts, live: held.live }; }
+  const { responseId, ...live } = held.live;
+  return { parts, live };
+}
+const adopt = (page, held) => {
+  const { parts, live } = keeperNamed(page, held);
+  return {
+    ...page, ...(live ? { live } : {}),
+    // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words. On a turn its keeper names
+    // (#10386), a whole page holds every stored reply, named as activity names them once activity's (Q35, #10719): those held go. A cut
+    // one keeps the held turn's live replies, which a page of it lags (Q35 R2).
+    parts: (page.truncated || held.truncated || page.partsMore || held.partsMore) && !page.wireId ? parts
+      : mergeParts(held.parts.filter((p) => p.kind === 'response' && p.text && !(page.wireId && p.at) && !(p.live && parts.some((q) => q.kind === 'response' && q.text?.trim() === p.text.trim()))), parts),
+    ...(held.carried ? { carried: true, prompt: page.prompt ?? held.prompt, kind: page.kind ?? held.kind } : {}),
+  };
+};
 
 export class HistoryStore {
   #entries = new Map();
@@ -177,7 +195,7 @@ export class HistoryStore {
     return {
       hostId, sessionId, turns: [], cursors: new Map(), before: null, start: null, endPartial: false, phase: 'idle', why: null,
       unsupported: false, loading: null, error: null, atLatest: true, latest: null, last: null, recovering: null, seen: false,
-      generation: 0, tail: Promise.resolve(), queued: {}, running: {}, revision: 0, noticeRecovery: null, revisions: new Map(), counted: null,
+      generation: 0, tail: Promise.resolve(), queued: {}, running: {}, revision: 0, noticeRecovery: null, revisions: new Map(), counted: null, replies: null,
     };
   }
 
@@ -231,7 +249,9 @@ export class HistoryStore {
     // The page with no cursor is the newest, and is kept small (HISTORY.firstTurns); `limit`, when
     // given, sets every page's size.
     const limit = this.limit ?? (cursor ? null : this.first);
-    return client.history(e.sessionId, { ...(cursor ? { before: cursor } : {}), ...(limit ? { limit } : {}) });
+    // The newest page alone asks how many replies the host recorded, of a host that says it can.
+    const replies = !cursor && client.capabilities?.includes(HISTORY.repliesCapability);
+    return client.history(e.sessionId, { ...(cursor ? { before: cursor } : {}), ...(limit ? { limit } : {}), ...(replies ? { replies } : {}) });
   }
 
   #fail(e, on, reason, fromHost) {
@@ -256,7 +276,13 @@ export class HistoryStore {
     }
     if (gen !== e.generation) { return; }
     if (result.stale) { this.#fail(e, 'newest', 'the machine called a request with no cursor stale', true); return; }
+    this.#replies(e, result);
     this.#land(e, result, 'newest', started);
+  }
+
+  // Only a newest page (no cursor) says the replies; every one that does replaces what was held.
+  #replies(e, result) {
+    if (result.turns) { e.replies = Number.isSafeInteger(result.replyCount) ? { count: result.replyCount, lastReply: result.lastReply ?? null, lastTurn: result.lastReplyTurn ?? null } : null; }
   }
 
   async #earlier(e, gen, keepLatest) {
@@ -294,6 +320,7 @@ export class HistoryStore {
         continue;
       }
       if (!result.turns) { this.#land(e, result, 'earlier', started); return; }
+      if (cursor === null) { this.#replies(e, result); }
       let oldest;
       if (collecting) {
         pending.push(result);
@@ -627,6 +654,7 @@ export class HistoryStore {
       atLatest: e.atLatest,
       latest: e.latest,
       revision: e.revision,
+      replies: e.replies,
     };
   }
 

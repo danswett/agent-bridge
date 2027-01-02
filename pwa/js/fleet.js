@@ -36,6 +36,9 @@ export class FleetStatus {
   #epochs = new Map();
   // Advanced by clear(): one sign-in's looks from another's.
   #generation = 0;
+  // Set by clear(): the relay may stay up a while after sign-out (order roaming's last requests,
+  // #8195 review), and nothing may open a channel to a machine for the account meanwhile.
+  #retired = false;
   #queue = Promise.resolve();
   #queued = new Set();
   // Each machine shown: the client its usage is followed on, and when it was last asked for its
@@ -175,14 +178,18 @@ export class FleetStatus {
   // of the machine's static key, as that channel's handshake proved it (null where it has none),
   // for a press signed for that machine (Update now): made once the channel is open.
   async call(id, op, data) {
+    if (this.#retired) { throw new Error('signed out'); }
     this.#calls += 1;
     const made = async (channel) => (typeof data === 'function' ? data(channel?.hs?.remoteStatic ? new Uint8Array(channel.hs.remoteStatic) : null) : data);
     try {
+      // Sign-out retires the fleet but keeps the relay up for roaming (#8195 review): a press
+      // already waiting on its channel or its signed payload then sends nothing.
+      const live = () => { if (this.#retired) { throw new Error('signed out'); } };
       const link = this.#followed(id) ? this.hosts.link(id) : null;
-      if (link?.phase === 'open' && link.client) { return await link.client.request(op, await made(link.channel)); }
+      if (link?.phase === 'open' && link.client) { const d = await made(link.channel); live(); return await link.client.request(op, d); }
       const channel = await this.connection.openChannel(id, { timeoutMs: 10000 });
       const client = this.makeClient(channel);
-      try { return await client.request(op, await made(channel)); } finally { client.close(); }
+      try { live(); const d = await made(channel); live(); return await client.request(op, d); } finally { client.close(); }
     } finally {
       this.#calls -= 1;
     }
@@ -271,6 +278,7 @@ export class FleetStatus {
 
   // Everything tied to the signed-in account goes with it.
   clear() {
+    this.#retired = true;
     this.#generation++;
     this.#started = false;
     this.#stopTimer();
@@ -291,6 +299,8 @@ export class FleetStatus {
   }
 
   #onHosts() {
+    // Signed out: the account's machines are not read, though the relay stays up for roaming (#8195 review).
+    if (this.#retired) { return; }
     const shown = new Set();
     for (const link of this.hosts.links()) {
       const { id, client } = link;
@@ -354,7 +364,7 @@ export class FleetStatus {
   // Looks at every online machine not shown that has not been looked at for a minute. One at
   // a time: a phone opening the app should not start a handshake with every machine at once.
   probe() {
-    if (!this.connection.ready || this.doc?.visibilityState === 'hidden') { return; }
+    if (this.#retired || !this.connection.ready || this.doc?.visibilityState === 'hidden') { return; }
     // Each machine shown is asked again on its own channel: it may have become read-only, or
     // stopped being. One that says when (hello.changed) is asked only now and then, in case it
     // was missed; one that doesn't, every refreshEveryMs.
@@ -379,7 +389,7 @@ export class FleetStatus {
   }
 
   async #probeOne(id) {
-    if (!this.connection.ready || this.#followed(id) || !this.connection.presence.some((d) => d.id === id)) { return; }
+    if (this.#retired || !this.connection.ready || this.#followed(id) || !this.connection.presence.some((d) => d.id === id)) { return; }
     let channel = null;
     let client = null;
     const epoch = this.#epochs.get(id) ?? 0;
@@ -390,6 +400,8 @@ export class FleetStatus {
     try {
       // hello goes first: a host that takes it early answers it in the handshake (#603).
       channel = await this.connection.openChannel(id, { timeoutMs: 10000, early: { op: Ops.hello, data: {} } });
+      // Sign-out keeps the relay up for roaming (#8195 review): a look forgotten meanwhile asks nothing.
+      if (forgotten()) { return; }
       client = this.makeClient(channel);
       // Each answer is dropped if the machine has been shown meanwhile: its own channel then
       // has newer figures, and the book keeps one report per machine. And if it has been
@@ -405,10 +417,13 @@ export class FleetStatus {
         // Said by the machine itself, so its last report goes; one that cannot be reached keeps it.
         this.book.delete(id);
       }
+      // Sign-out keeps the relay up for roaming (#8195 review): a look forgotten meanwhile asks nothing more.
+      if (forgotten()) { return; }
       if (hello.capabilities.includes(UPDATE.capability)) {
         const state = await client.updateState();
         if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
       } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
+      if (forgotten()) { return; }
       if (hello.capabilities.includes(SIGN_IN_DEVICES.capability)) {
         const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
         if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }

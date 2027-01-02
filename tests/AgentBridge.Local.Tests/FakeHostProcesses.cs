@@ -4,11 +4,12 @@ using Xunit;
 namespace AgentBridge.Local.Tests;
 
 // A clock that moves only when it is told to. A timer fires on the thread that moves the clock, at exactly its time.
+// Elapsed time (timestamps and timers) and the wall clock are apart, as on a machine: Step sets the wall clock alone.
 sealed class FakeClock : TimeProvider
 {
     sealed class Timer(FakeClock clock, TimerCallback callback, object? state) : ITimer
     {
-        public DateTimeOffset? Due;
+        public TimeSpan? Due;
         public void Fire() => callback(state);
         public bool Change(TimeSpan dueTime, TimeSpan period) { lock (clock.timers) { Due = dueTime < TimeSpan.Zero ? null : clock.now + dueTime; } return true; }
         public void Dispose() { lock (clock.timers) { clock.timers.Remove(this); } }
@@ -16,10 +17,14 @@ sealed class FakeClock : TimeProvider
     }
 
     readonly List<Timer> timers = [];
-    DateTimeOffset now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+    TimeSpan now, stepped;
+    static readonly DateTimeOffset Origin = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
 
-    public override DateTimeOffset GetUtcNow() { lock (timers) { return now; } }
+    public override DateTimeOffset GetUtcNow() { lock (timers) { return Origin + now + stepped; } }
+    public override long GetTimestamp() { lock (timers) { return now.Ticks; } }
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
     public void Advance(TimeSpan by) { lock (timers) { now += by; } }
+    public void Step(TimeSpan by) { lock (timers) { stepped += by; } }
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
@@ -45,6 +50,28 @@ sealed class FakeClock : TimeProvider
     }
 }
 
+// Where the switcher's host calls run in the tests: each on a thread of its own, which the switcher's thread waits for, so
+// the call has returned before the switcher awaits it and the sequence goes on, inline, on its own thread. A call the test
+// holds (Hold) stops being waited for: the switcher then awaits it as it would a call that never returns, and Pump moves
+// the clock past it.
+sealed class HostCalls
+{
+    [ThreadStatic] static ManualResetEventSlim? returned;
+    int running;
+    public bool Idle => Volatile.Read(ref running) == 0;
+    // Called by a call the test keeps from returning: the clock goes on without it.
+    public void Hold() => returned?.Set();
+
+    public void Run(Action call)
+    {
+        Interlocked.Increment(ref running);
+        using var done = new ManualResetEventSlim();
+        new Thread(() => { returned = done; try { call(); } finally { if (!done.IsSet) { done.Set(); } } }) { IsBackground = true }.Start();
+        Assert.True(done.Wait(TimeSpan.FromSeconds(30)), "a host call neither returned nor was held");
+        Interlocked.Decrement(ref running);
+    }
+}
+
 // A machine for HostSwitcher: host processes, the record, and one clock for all of it. Nothing here waits on real
 // time or a real process. Every effect is written to Journal with the fake time it happened at.
 sealed class FakeHostProcesses : IHostProcesses
@@ -64,6 +91,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public static readonly Proof Serving = new(true, true, true, true, []);
     public readonly FakeClock Time = new();
+    public readonly HostCalls Calls = new();
     public readonly DateTimeOffset Began;
     public readonly List<Running> Processes = [];
     public readonly List<string> Journal = [];
@@ -83,7 +111,9 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public FakeHostProcesses(InstallState record) { Record = record with { Generation = 1 }; Began = Time.GetUtcNow(); }
 
-    public TimeSpan Elapsed => Time.GetUtcNow() - Began;
+    public TimeSpan Elapsed => Time.GetElapsedTime(0);
+    // Journal times are written and read in the invariant culture, so At parses them on a comma-decimal machine too.
+    string Stamp => Elapsed.TotalSeconds.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
     public IEnumerable<Running> AliveNow => Processes.Where(p => !p.Ended && !(p.ExitsAt <= Time.GetUtcNow()));
     public IEnumerable<string> Effects => Journal.Select(line => line[(line.IndexOf(' ') + 1)..]);
     public TimeSpan At(string effect) => TimeSpan.FromSeconds(double.Parse(Journal.Single(line => line.EndsWith(' ' + effect)).Split(' ')[0],
@@ -96,7 +126,7 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
-    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add);
+    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add) { Calls = Calls.Run };
 
     public void PowerBackOn() { crashed = false; CrashAfter = null; }
 
@@ -108,9 +138,10 @@ sealed class FakeHostProcesses : IHostProcesses
         var (idle, from) = (System.Diagnostics.Stopwatch.StartNew(), Elapsed);
         while (!task.IsCompleted)
         {
-            if (Time.FireNext()) { idle.Restart(); continue; }
-            Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
+            // Checked before firing: a sequence that keeps scheduling retries always has a timer to fire.
             Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
+            if (Calls.Idle && Time.FireNext()) { idle.Restart(); continue; }
+            Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
             Thread.Yield();
         }
         return task.GetAwaiter().GetResult();
@@ -142,7 +173,7 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         Guard();
         var process = Processes.SingleOrDefault(p => p.Seen.Pid == pid && p.Seen.Started == started);
-        if (process is { CannotBeEnded: true }) { Journal.Add($"{Elapsed.TotalSeconds:0.000} end refused {pid}"); return false; }
+        if (process is { CannotBeEnded: true }) { Journal.Add($"{Stamp} end refused {pid}"); return false; }
         if (process is not null && AliveNow.Contains(process)) { process.Ended = true; Did($"end {pid}", "end"); }
         return true;
     }
@@ -151,7 +182,7 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         Guard();
         Assert.DoesNotContain(AliveNow, p => p.Seen.Profile == profile);   // two hosts of one profile never run
-        if (CannotStart.Contains(version.Version)) { Journal.Add($"{Elapsed.TotalSeconds:0.000} start refused {version.Version}"); return null; }
+        if (CannotStart.Contains(version.Version)) { Journal.Add($"{Stamp} start refused {version.Version}"); return null; }
         var seen = Run(profile, version);
         if (ExitsAtStart.Contains(version.Version)) { Processes[^1].ExitsAt = Time.GetUtcNow(); }
         Did($"start {version.Version}", "start");
@@ -160,6 +191,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public async Task<Proof?> ReadProof(HostSeen host, CancellationToken ct)
     {
+        Guard();
         var process = Processes.Single(p => p.Seen == host);
         var proof = ProofOf.TryGetValue(process.Version.Version, out var says) ? await says(Time.GetUtcNow() - process.StartedAt) : Serving;
         if (proof is { Serving: true }) { Did($"proof {process.Version.Version}", "proof"); }
@@ -172,7 +204,7 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         kind ??= effect;
         done[kind] = done.GetValueOrDefault(kind) + 1;
-        Journal.Add($"{Elapsed.TotalSeconds:0.000} {effect}");
+        Journal.Add($"{Stamp} {effect}");
         if (CrashAfter == $"{kind}:{done[kind]}") { crashed = true; }
     }
 

@@ -82,8 +82,8 @@ Neither session names nor machine display names are returned in this projection.
 Echoing a fixed requested token is not reading untrusted registry text.
 The protocol cut must pin the exact JSON shapes and refusal order in vectors.
 
-Require the existing `hello`, `agent.hello`, read scope, script-operation checks,
-attempted audit before reading, and fleet-read completion handling. MCP only wraps
+Require the existing `hello`, `agent.hello`, read scope, script-operation checks
+and fleet-read completion handling (a roster read is not audited, #10743). MCP only wraps
 that operation; it holds no relay credential and has no separate resolver.
 The host internally matches labels; it never returns free text as instructions.
 Reading names remains a separate explicit content read with the existing taint

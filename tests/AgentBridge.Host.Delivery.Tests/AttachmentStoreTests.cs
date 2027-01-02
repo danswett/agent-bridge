@@ -195,6 +195,64 @@ public sealed class AttachmentStoreTests : IDisposable
         }
     }
 
+    // #1015: a profile under a folder with a space (a user name like "Dan Swett") stages under
+    // the folder's 8.3 short name, which an @ mention carries; only a volume without short
+    // names still refuses, before anything is written.
+    [Fact]
+    public void A_staging_folder_with_a_space_stages_under_its_short_name_or_refuses_before_writing()
+    {
+        var spaced = Path.Combine(f.Root, "Dan Swett", "attachments");
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = spaced, Time = time }, sweep: false);
+        var bytes = Png(10);
+        var start = Start(bytes);
+        s.Start(Phone, start);
+        s.Chunk(Phone, Chunk(start, bytes, 0, bytes.Length));
+        var (claim, _) = s.Claim(Phone, Refs(start));
+
+        if (OperatingSystem.IsWindows() && ShortName(Path.Combine(f.Root, "Dan Swett")) is { } shortName && !shortName.Any(char.IsWhiteSpace))
+        {
+            var path = Assert.Single(s.Stage(claim!));
+            Assert.DoesNotContain(path, char.IsWhiteSpace);
+            // Only the spaced part is shortened: the sent views look for an "attachments" part.
+            Assert.Equal("attachments", Path.GetFileName(Path.GetDirectoryName(path)));
+            Assert.Equal(bytes, File.ReadAllBytes(path));
+            Assert.Single(Directory.GetFiles(spaced));
+            return;
+        }
+        var e = Assert.Throws<SpacedFolderException>(() => s.Stage(claim!));
+        Assert.Equal("the host's attachment folder has a space in its path, which an @ mention cannot carry", e.Message);
+        Assert.False(Directory.Exists(spaced) && Directory.EnumerateFiles(spaced).Any());
+    }
+
+    // The inbox's paths travel in JSON, not a typed @ mention, so it stages under the long name
+    // of a spaced folder, short names or not.
+    [Fact]
+    public void Inbox_staging_keeps_a_spaced_folder_by_its_long_name()
+    {
+        var spaced = Path.Combine(f.Root, "Dan Swett", "attachments");
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = spaced, Time = time }, sweep: false);
+        var bytes = Png(10);
+        var start = Start(bytes);
+        s.Start(Phone, start);
+        s.Chunk(Phone, Chunk(start, bytes, 0, bytes.Length));
+        var (claim, _) = s.Claim(Phone, Refs(start));
+
+        var path = Assert.Single(s.Stage(claim!, mentionable: false));
+        Assert.Equal(Path.GetFullPath(spaced), Path.GetDirectoryName(path));
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    static string? ShortName(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var buffer = new char[1024];
+        var n = GetShortPathNameW(folder, buffer, buffer.Length);
+        return n > 0 && n < buffer.Length ? new string(buffer, 0, n) : null;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int GetShortPathNameW(string longPath, char[] shortPath, int length);
+
     [SupportedOSPlatform("windows")]
     static void AssertOnlyMe(string folder)
     {
@@ -805,5 +863,23 @@ public sealed class AttachmentStoreTests : IDisposable
         // Ones small enough for memory do not count against it.
         small.Start(Phone, Start(Png(100), "c.png"), direct: true);
         Assert.Equal(2, small.Count);
+    }
+
+    // #8435: agents' large files have their own share of the bytes on disk, so they can never fill it ahead of a person's upload.
+    [Fact]
+    public void Agents_hold_at_most_their_share_of_the_bytes_on_disk_so_a_persons_large_upload_still_fits()
+    {
+        var bytes = Png(AttachmentLimits.Bytes + 1);
+        using var s = new AttachmentStore(new AttachmentOptions
+        {
+            StagingRoot = Staging, Time = time, MaxHeldBlobBytes = 3L * bytes.Length, MaxHeldBlobBytesByAgents = 2L * bytes.Length - 1,
+        }, sweep: false);
+        s.Start("agent:aaaa/s1", Start(bytes, "a.png"), direct: true);
+        Assert.StartsWith("the host is already holding 0 MiB of large attachments from agents",
+            Assert.Throws<InvalidOperationException>(() => s.Start("agent:bbbb/s2", Start(bytes, "b.png"), direct: true)).Message);
+        // The person's device is not counted against agents and takes the rest.
+        s.Start(Phone, Start(bytes, "c.png"), direct: true);
+        s.Start(Phone, Start(bytes, "d.png"), direct: true);
+        Assert.Equal(3, s.Count);
     }
 }

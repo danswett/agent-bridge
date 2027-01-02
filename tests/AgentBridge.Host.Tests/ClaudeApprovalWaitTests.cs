@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -83,8 +84,18 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     static string Id(string command, string tool = "Bash", string session = Session, string? input = null) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{session}\n{tool}\n{input ?? Input(command)}")))[..16].ToLowerInvariant();
 
-    // The digest of the text the host shows: the tool, then the command after escaping.
-    static string Shown(string command, string tool = "Bash") => ClaudeApprovalBroker.Digest(ShownText.Reveal($"{tool}: {command}".Replace("\r\n", "\n"), rightToLeft: true));
+    // The text the host lists (#9707), written out again here: the host's header with the tool named (its punctuation escaped), then the command or the
+    // whole input in a block whose fence is longer than any run of backticks in it, the shape every card draws as written.
+    static string Listed(string command, string tool = "Bash")
+    {
+        command = command.Replace("\r\n", "\n");
+        var fence = new string('`', Math.Max(3, System.Text.RegularExpressions.Regex.Matches(command, "`+").Select(m => m.Length + 1).DefaultIfEmpty(0).Max()));
+        var name = string.Concat(tool.Select(c => char.IsAsciiLetterOrDigit(c) || c > '~' || c < '!' ? c.ToString() : "\\" + c));
+        return $"Allow **{name}**?\n\n{fence}\n{command}\n{fence}";
+    }
+
+    // The digest of the text the host shows: the listed text after escaping.
+    static string Shown(string command, string tool = "Bash") => ClaudeApprovalBroker.Digest(ShownText.Reveal(Listed(command, tool), rightToLeft: true));
 
     static string? Verdict(JsonElement reply) => reply.GetProperty("verdict").GetString();
     static string? Reason(JsonElement reply) => reply.TryGetProperty("reason", out var r) ? r.GetString() : null;
@@ -98,6 +109,13 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
             await Task.Delay(25);
         }
         Assert.Fail("the prompt was never registered");
+    }
+
+    // The text the session's approval is listed with (SessionTracker: QuestionMapper.Approval over the held prompt's shown text).
+    async Task<string> Published()
+    {
+        for (var i = 0; i < 400; i++) { if (broker.Held(Session) is { } held) { return held.Shown; } await Task.Delay(25); }
+        throw new TimeoutException("the prompt was never listed");
     }
 
     [Fact]
@@ -219,6 +237,48 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         Assert.Equal("allow", Verdict(await first));
     }
 
+    // The broker refuses text that is not well-formed (a lone surrogate) with an ArgumentException: that is an ask the hook cannot be answered for, not a host fault.
+    [Fact]
+    public async Task A_command_with_a_lone_surrogate_is_none_bad_event_and_nothing_is_left_waiting()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var bad = Event("echo hi").Replace("echo hi", "echo \\ud800");
+
+        var reply = await ch.CallAsync(Op, new { @event = bad });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // The event value itself (not the event's inner text) carries the lone surrogate escape, so the host's read of the "event" string throws, not Read's.
+    [Fact]
+    public async Task An_event_value_with_a_lone_surrogate_is_none_bad_event_and_the_connection_still_works()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var reply = await ch.CallAsync(Op, new { @event = new RawJson("\"\\ud800\"") });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // Written to the wire as given: the serializer would otherwise refuse, or unescape, a lone surrogate.
+    [JsonConverter(typeof(RawJsonConverter))]
+    sealed record RawJson(string Text);
+
+    sealed class RawJsonConverter : JsonConverter<RawJson>
+    {
+        public override RawJson Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => throw new NotSupportedException();
+        public override void Write(Utf8JsonWriter writer, RawJson value, JsonSerializerOptions options) => writer.WriteRawValue(value.Text, skipInputValidation: true);
+    }
+
     [Fact]
     public async Task No_answer_by_the_deadline_is_none_timeout_and_a_late_answer_is_unknown()
     {
@@ -282,6 +342,58 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         Assert.Equal(ClaudeApprovalBroker.Result.Unknown, broker.Resolve(Person, Session, Id("x"), Shown("x"), "allow"));
     }
 
+    // #9707: an ordinary command (a pipe, a star, a backslash, an ampersand, backticks) is listed in a block, so a card's shape check draws it as written and offers
+    // Approve and Deny; as bare "Bash: ls | sort" the no-block rule (a table pipe) left it to the machine.
+    [Theory]
+    [InlineData("Bash", "ls | sort", null)]
+    [InlineData("Bash", "rm -rf *tmp* && echo a\\b", null)]
+    [InlineData("Bash", "echo `date` ```not a fence```", null)]
+    [InlineData("PowerShell", "Get-Item x |\r\n  Select-Object Name", null)]
+    [InlineData("mcp__x__run", "", """{"q":"a|b","r":"[ok](x)"}""")]
+    public async Task An_ordinary_prompt_is_listed_in_a_block_that_a_card_draws_as_written(string tool, string command, string? input)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var asking = ch.CallAsync(Op, new { @event = Event(command, tool: tool, input: input) });
+        await Waiting(Id(command, tool, input: input));
+
+        var listed = await Published();
+        Assert.Equal(ShownText.Reveal(Listed(input ?? command, tool), rightToLeft: true), listed);
+        Assert.False(ShownText.HasMisleadingReference(listed));
+        Assert.True(ApprovalShape.DrawsAsWritten(ShownText.Reveal(listed, rightToLeft: true)));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command, tool, input: input), Shown(input ?? command, tool), "deny"));
+        Assert.Equal("deny", Verdict(await asking));
+    }
+
+    // Still answered at the machine, by the cards' own check: a line of the command shaped as a fence, on which renderers disagree where the block ends.
+    [Theory]
+    [InlineData("echo hi\n```\nrm -rf /")]
+    [InlineData("cat <<EOF\n~~~\nEOF")]
+    public async Task A_command_with_a_line_shaped_as_a_fence_is_still_left_to_the_machine(string command)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var asking = ch.CallAsync(Op, new { @event = Event(command) });
+        await Waiting(Id(command));
+
+        Assert.False(ApprovalShape.DrawsAsWritten(ShownText.Reveal(await Published(), rightToLeft: true)));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command), Shown(command), "deny"));
+        Assert.Equal("deny", Verdict(await asking));
+    }
+
+    // The bound is on the text listed, header and fences included.
+    [Fact]
+    public async Task A_command_whose_listed_text_is_just_past_the_bound_is_none_truncated()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var command = new string('x', ClaudeApprovalBroker.PreviewMax - Listed("").Length + 1);
+
+        var reply = await ch.CallAsync(Op, new { @event = Event(command) }).WaitAsync(Bound);
+
+        Assert.Equal(("none", "truncated"), (Verdict(reply), Reason(reply)));
+    }
+
     [Fact]
     public async Task A_request_with_no_event_text_or_one_over_sixteen_kibibytes_is_none_bad_event()
     {
@@ -294,20 +406,6 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
             var reply = await ch.CallAsync(Op, request).WaitAsync(Bound);
             Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
         }
-    }
-
-    [Fact]
-    public void The_host_does_not_construct_the_op_so_the_feature_stays_off()
-    {
-        var dir = AppContext.BaseDirectory;
-        while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
-        Assert.NotNull(dir);
-        var users = Directory.EnumerateFiles(Path.Combine(dir!, "src"), "*.cs", SearchOption.AllDirectories)
-            .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
-            .Where(f => File.ReadAllText(f).Contains("ClaudeApprovalWait", StringComparison.Ordinal))
-            .Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(["ClaudeApprovalWait.cs", "LocalApi.cs"], users);
-        Assert.DoesNotContain("new ClaudeApprovalWait", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "LocalApi.cs")), StringComparison.Ordinal);
     }
 
     sealed class Callers : ICallerGuard

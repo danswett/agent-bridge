@@ -13,7 +13,8 @@ public sealed partial class FleetStopTests
         internal bool Unavailable;
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
-            Reads++;
+            // Batch rows read concurrently (one Task.Run each): a plain ++ lost one of two reads on CI (#10752).
+            Interlocked.Increment(ref Reads);
             if (Unavailable) { throw new IOException("private fixture text"); }
             return Task.FromResult(new FleetRosterSnapshot("123", Machines));
         }
@@ -55,7 +56,7 @@ public sealed partial class FleetStopTests
         Assert.Equal(0, result.Exit);
         Assert.Equal((1, 1), (roster.Reads, injector.Calls));
         Assert.Empty(result.Error);
-        Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp && row.Outcome == "attempted");
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp);
     }
 
     [Fact]
@@ -151,6 +152,33 @@ public sealed partial class FleetStopTests
         Assert.Equal(0, replay.Exit);
         Assert.Equal(result.Json.GetProperty("results").GetRawText(), replay.Json.GetProperty("results").GetRawText());
         Assert.Equal((2, 1), (roster.Reads, injector.Calls));
+    }
+
+    // #9649: a batch row that waits on the audit lock past the production 2 s, as on a loaded runner, still ends its target.
+    [Fact]
+    public async Task A_batch_row_that_waits_on_the_audit_lock_still_ends_its_target()
+    {
+        Own();
+        var roster = Roster();
+        Task<(int Exit, JsonElement Json, string Error)> run;
+        using (HoldAuditLock())
+        {
+            run = Task.Run(() => RosterCli(roster, true));
+            await Task.Delay(TimeSpan.FromMilliseconds(6000));
+        }
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(result.Json.TryGetProperty("results", out var rows), result.Json.GetRawText());
+        Assert.Equal(["ended"], rows.EnumerateArray().Select(r => r.GetProperty("outcome").GetString()));
+    }
+
+    // #9535: an audit lock that is never released fails a fixture end in bounded time instead of hanging the test.
+    [Fact]
+    public async Task A_never_released_audit_lock_fails_a_provenance_end_in_bounded_time()
+    {
+        lockSlowdown = 1;
+        using var held = HoldAuditLock();
+        var receipt = await Task.Run(() => EndByRecord(Provenance((_, process) => process is { Id: 700 }))).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal("audit-unavailable", receipt.Reason);
     }
 
     [Fact]

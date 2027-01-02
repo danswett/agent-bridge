@@ -106,7 +106,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/inbox.js`, `js/ui/inbox-view.js` | A session's inbox in Details (#5891, the person verbs of #5868), shown only where the machine offers `inbox.person` (`?demo=1&inbox=1`): Show inbox lists each queued message's sender, state, class and age, never a body; Spill to a file and Purge each wait for a confirmation and say what the machine did, or why it did not. Through the relay a machine offers it only to a device pinned there as a person, once its mailbox is active (#5865, #5970) |
 | `js/move.js`, `js/ui/move-view.js` | A session moving to another machine (#1715, ui.md 6.6.2): the move contract's five steps (`MoveTelemetry`, [v1-machine-load.md](../docs/protocol/v1-machine-load.md)) as done, in progress, failed or not reached, in words and icons; "Moving from X to Y" under the header, "Moving to Y" on the row, a failure with its reason and the original still answerable, and "Moved to Y" with Go to it (no target until the new session's id is known). Machine names come from the data and no session content is shown. Fed by a fake step stream (`?demo=1&move=ok` or `move=fail`) until the host sends the real events |
 | `js/transfer.js` | Signed commands: bringing a session from another machine (the account's other machines' sessions, `sessions.transfer.serve`, and the command this device signs for the one a session is on, [v1-transfer.md](../docs/protocol/v1-transfer.md)), and answering a folder-trust question (`launch.trust:trust` or `:quit`, for the machine asking it), held to the host's by shared test vectors |
-| `js/launch-options-cache.js` | The last `launch.options` each machine gave, kept in memory with when it came and why the last ask failed. Online machines are asked one at a time in the background, so the Start a session form opens at once with its choices and their age. A machine is asked again only on a data event (it reconnects, the panel is opened, or a launch is refused or fails), never on a timer (#1511). A machine whose host offers `launch.options.notice` is not asked when the panel opens: its answer stays current, with no age shown, until it sends `launch.options.changed` with another version or its channel opens again (#7707). The host still checks every launch itself (#1527) |
+| `js/launch-options-cache.js` | The last `launch.options` each machine gave, kept in memory with when it came and why the last ask failed. Online machines are asked one at a time in the background, so the Start a session form opens at once with its choices and their age. A machine is asked again only on a data event (it reconnects, the panel is opened, or a launch is refused or fails), never on a timer (#1511). A machine whose host offers `launch.options.notice` keeps its answer current, with no age shown, until it sends `launch.options.changed` with another version or its channel opens again (#7707); opening the panel asks it only whether that answer changed, naming its version, and an `unchanged` answer keeps it (#7697 H2). The host still checks every launch itself (#1527) |
 | `js/launch-machines.js` | Launch's Machine picker: every machine of the account in order (those that can launch, then the rest, each by name), each one that cannot take a launch now disabled with the reason this device already holds: offline and when last seen, reconnecting, or Can't take launches. View only stays pickable, for its folder-trust questions (ui.md §6.15 rule 2, #7710) |
 | `js/launch-memory.js` | What Launch remembers on each machine, in this browser's storage by host id: Workspace, Agent and Permissions, and Model, Effort and Context per agent, as the person picks. Ids and names only; one machine's never used for another (ui.md §6.15 rule 4, #7711) |
 | `js/launch-service.js` | Starting sessions: `answer-service.js` with `session.launch`, one launch on its way per machine, resent with the same request until it has an outcome, and only to the run of the host it first went to (`machine.instance`) |
@@ -123,6 +123,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/signin-devices.js` | Who can sign Copilot in on a machine (#972, ui.md §6.6): the tolerant reader of `signin.devices` (only a roster read lists anyone; a kind not a person's is dropped) and the row's words, in Creative's, with this device named and more than three folded. Read-only: nothing here adds or removes a device |
 | `js/diagnostics.js` | A machine's diagnostics ([v1-diagnostics.md](../docs/protocol/v1-diagnostics.md), #802): the reader of `diagnostics.get`'s snapshot, its plain-text report, and `DiagnoseControl`, Diagnose on a machine's row, never asked of a host that does not offer it, and Copy only after the person says they reviewed it |
 | `js/agent-switches.js`, `js/ui/agent-switches-view.js` | Agents on every host (Phase 1, #6382; [v1-sessions.md](../docs/protocol/v1-sessions.md), "Agent switches"): on the Fleet page, the agent switches and the Chief's role set on every online machine in one tap, one `manage.agents.set` press per machine signed for the key its channel proved, and each machine's own answer (done, already set, or not set and why); an optional role catalog (JSON) goes beside each press, bound by the `rolesSha256` it signs; the form remembers what was last set on this device |
+| `js/ui/make-chief.js` | **Make Chief** in a session's Details on hosts offering `manage.agents` (#10503): after the person confirms the ruled prompt, one `manage.agents.set` `chiefSession` press signed for that machine seats the session as its Chief; the machine's answer in words |
 | `js/forget.js` | Forgetting an offline machine ([roster.md](../docs/protocol/roster.md)): two presses, the first arming for 5 seconds; an arm goes with a machine that comes back; the relay's refusals in words |
 | `sw.js` | The service worker: each release in a cache of its own, filled whole when its worker installs and served from there without asking the network, so a warm start waits on nothing and works offline (#609); anything else (the demo's chunk) stale-while-revalidate; and showing pushes (`push`) and opening the app at them (`notificationclick`). A release changes only as a whole: the browser checks `sw.js` on each start and the app on each return to the front, a new worker fills its own cache before it takes over, and the app then offers Reload, so old and new modules never mix (#26). The release before is kept for a page still open on it |
 | `js/release-watch.js` | New releases that keep failing to install (#650): a release installs whole or not at all, so one file missing from a deploy leaves the app on the release it has, and the browser tries again quietly at every start. After three failures in a row (counted in `localStorage` under the release in control, from the worker's record, so a release that installs with no page open clears them too), an app running a release it has says so, with Try again (a reload, the browser's next try); a release that installs clears it |
@@ -729,6 +730,31 @@ including answers at the terminal or another device, cancellation and session en
 The latest 20 stay without a timer; reloading uses the host's history, never a cached refusal.
 `test/question-inline.spec.mjs` covers those records, reload and a later question; the refusal
 and reply-box regression is in `test/closed-question.spec.mjs`.
+
+### Typing latency baseline (#2736)
+
+It runs only when asked for: `PWA_TYPING_PERF=1 npx playwright test typing-perf.spec.mjs`.
+Default runs, PR CI among them, leave it out, since it costs runner time. It never runs on a
+live machine. It runs in Chromium and WebKit,
+with desktop Windows and touch iPad viewport/platform profiles (emulation, not real devices).
+Local browser/server execution still follows root AGENTS permissions.
+Each case types 80 trusted native keystrokes: short history, 500 total turns with at least
+104 history turns rendered, the same with 20 Hz demo-host streaming, and streaming with
+200 sessions. Session age is simulated; this is not a long-running soak or real relay test.
+Raw samples, nearest-rank p50/p95/max, worst frame gap, storage-write count, transcript
+mutation count, DOM size and optional Chromium heap figures appear in `TYPING_PERF` JSON
+and the `typing-perf.json` test attachment. Heap data is null where unsupported.
+Latency starts at the native keydown timestamp and ends at the second animation frame
+after input: a conservative rendering-opportunity proxy, not a physical display timestamp.
+No warm-up samples or slow outliers are discarded. A 150 ms blocking-keydown control must fail
+the budget. The strict thresholds are p95, max and frame gap all **under 100 ms**.
+Breaches warn without failing this measurement slice; set `PWA_TYPING_PERF_GATE=1` to enforce
+them in the fix slice. Missing input, lost text and a broken sensitivity control always fail.
+The existing stack blocks service workers, so worker/push latency and actual device/OS/input-method
+latency remain unmeasured; these profiles do not establish the owner's all-platform guarantee.
+A keystroke in the reply box costs nothing that scales with the draft: the byte count is skipped
+while the draft can't reach the 75% notice, the notice is written only when it changes, and the
+box isn't re-measured while it can't change height (`test/unit/reply-keystroke.test.mjs`).
 
 ```
 npm ci                                    # esbuild for the build (the unit tests build the site too), and Playwright

@@ -36,47 +36,32 @@ public sealed class AgentAnswerLookupAuditTests : IDisposable
 
     [Theory]
     [InlineData(Ops.SessionAnswer)]
-    [InlineData(FleetList.FindOp)]
-    [InlineData(FleetList.Op)]
-    public async Task Each_authenticated_answer_refusal_or_lookup_writes_one_private_credential_attributed_record(string op)
+    public async Task Each_authenticated_answer_refusal_writes_one_private_credential_attributed_record(string op)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         JsonElement[] Lines() => Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "agents-*.jsonl")
             .SelectMany(f => File.ReadAllLines(f).Skip(1)).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
-        roster.BeforeRead = () => Assert.Single(Lines());
         var handle = Handler(new AgentAuditLog(root), CallerKind.Other);
-        if (op == Ops.SessionAnswer)
-        {
-            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body));
-            Assert.Contains("for the person", refusal.Message);
-        }
-        else if (op == FleetList.FindOp)
-        { Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body))).Message); }
-        else { Assert.NotNull(await handle(channel, op, Body)); }
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body));
+        Assert.Contains("for the person", refusal.Message);
         var entry = Assert.Single(Lines());
         Assert.Equal("agent:machine1/sess-1", entry.GetProperty("principal").GetString());
         Assert.Equal("agent:upstream/parent", Assert.Single(entry.GetProperty("chain").EnumerateArray()).GetString());
         Assert.Equal(op, entry.GetProperty("action").GetString());
-        Assert.Equal(op == Ops.SessionAnswer ? Target : "fleet", entry.GetProperty("target").GetString());
-        Assert.Equal(op == Ops.SessionAnswer ? "refused" : "attempted", entry.GetProperty("outcome").GetString());
+        Assert.Equal(Target, entry.GetProperty("target").GetString());
+        Assert.Equal("refused", entry.GetProperty("outcome").GetString());
         Assert.Equal("local", entry.GetProperty("direction").GetString());
         Assert.True(Guid.TryParse(entry.GetProperty("request").GetString(), out _));
         Assert.Equal(JsonValueKind.Null, entry.GetProperty("textLength").ValueKind);
         Assert.DoesNotContain("private", entry.GetRawText());
         Assert.DoesNotContain("owner", entry.GetRawText());
-        Assert.Equal(op switch { Ops.SessionAnswer => 0, FleetList.FindOp => 4, _ => 1 }, roster.Reads);
+        Assert.Equal(0, roster.Reads);
     }
 
     [Theory]
     [InlineData(Ops.SessionAnswer, 0)]
     [InlineData(Ops.SessionAnswer, 1)]
     [InlineData(Ops.SessionAnswer, 2)]
-    [InlineData(FleetList.FindOp, 0)]
-    [InlineData(FleetList.FindOp, 1)]
-    [InlineData(FleetList.FindOp, 2)]
-    [InlineData(FleetList.Op, 0)]
-    [InlineData(FleetList.Op, 1)]
-    [InlineData(FleetList.Op, 2)]
     public async Task A_missing_false_or_throwing_append_refuses_before_any_answer_dispatch_or_roster_read(string op, int storeKind)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -120,10 +105,8 @@ public sealed class AgentAnswerLookupAuditTests : IDisposable
     sealed class Roster : IScopedFleetRoster
     {
         public int Reads;
-        public Action? BeforeRead;
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct)
         {
-            BeforeRead?.Invoke();
             Reads++;
             return Task.FromResult<IReadOnlyList<FleetMachine>>([]);
         }

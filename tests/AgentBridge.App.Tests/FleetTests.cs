@@ -145,6 +145,48 @@ public sealed class FleetTests : IAsyncLifetime
         Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", "there"))));
     }
 
+    // #8242 review: turning sync off and on switches the order's slot under the same account, which drops the role holders;
+    // the seats are read again, so the role's place comes back without waiting for another session change.
+    [Fact]
+    public async Task Switching_the_orders_slot_reads_the_role_seats_again()
+    {
+        const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
+        var successor = Guid.NewGuid().ToString();
+        remoteHost.Sessions.Add(Make.Session(successor, updated: Make.T0));
+        TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
+        link.Seats = JsonDocument.Parse($$"""[{ "roleId": "{{role}}", "binding": { "state": "active", "holderSessionId": "{{successor}}" } }]""").RootElement;
+        await BothMachinesAsync();
+        bool Held() => TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor)));
+        await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return Held(); }, "the successor in its role's pin");
+        var reads = link.SeatReads;
+        TestUi.Read(() => { main.Order.UseAccount("12345"); main.Order.UseAccount(null); return 0; });
+        Assert.False(Held());
+        await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return link.SeatReads > reads && Held(); }, "the seats read again");
+    }
+
+    // #8242 review: a seat read that an account switch overtook is the account before's, so its holders are not taken.
+    [Fact]
+    public async Task A_seat_read_an_account_switch_overtook_is_not_applied()
+    {
+        const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
+        var successor = Guid.NewGuid().ToString();
+        remoteHost.Sessions.Add(Make.Session(successor, updated: Make.T0));
+        TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        link.SeatsHeld = held;
+        link.Seats = JsonDocument.Parse($$"""[{ "roleId": "{{role}}", "binding": { "state": "active", "holderSessionId": "{{successor}}" } }]""").RootElement;
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return link.SeatReads > 0; }, "the seats asked");
+        link.Switch();
+        link.Set(FleetState.Connected, ("host-id", "Test PC"), ("remote-id", "Build server"));
+        held.SetResult();
+        // The clock is not advanced, so no new read starts: the only reply is the overtaken one. SeatsReplied counts
+        // before the reply is posted to the UI, so wait for the UI to run it too, not just for the count.
+        await Wait.UntilAsync(() => link.SeatsReplied > 0, "the overtaken read replied");
+        for (var i = 0; i < 5; i++) { TestUi.Read(() => 0); await Task.Delay(20); }
+        Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor))));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -430,6 +472,34 @@ public sealed class FleetTests : IAsyncLifetime
             Assert.False(here.Away);
             Assert.Equal(hereLine, here.StatusText);
             Assert.Equal(["there", "here"], main.Sessions.Select(c => c.Id));
+            return true;
+        });
+    }
+
+    // #2857: the list is the hosts' roster alone, never Home Assistant's entities. A session that
+    // ends on another machine leaves at once, and a machine gone silent keeps its rows, offline.
+    [Fact]
+    public async Task Without_Home_Assistant_a_session_ended_on_another_machine_leaves_at_once_and_a_silent_machines_rows_stay_offline()
+    {
+        Assert.DoesNotContain(typeof(MainViewModel).Assembly.GetReferencedAssemblies(), a => a.Name == "AgentBridge.HomeAssistant");
+        remoteHost.Sessions.Add(Make.Session("ending", updated: Make.T0.AddMinutes(2)));
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() => Card("ending") is not null, "the other machine's second session");
+
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("ending"));
+        await Wait.UntilAsync(() => Card("ending") is null, "the ended session's row gone");
+        var there = Card("there")!;
+        Assert.False(TestUi.Read(() => there.Away));
+
+        Leave();
+        clock.Advance(TimeSpan.FromSeconds(20));
+        await Wait.UntilAsync(() => there.Away, "the silent machine's rows marked offline");
+        var here = Card("here")!;
+        TestUi.Read(() =>
+        {
+            Assert.Equal(["there", "here"], main.Sessions.Select(c => c.Id));
+            Assert.Equal("Offline · Build server", there.RowFacts);
+            Assert.False(here.Away);
             return true;
         });
     }
@@ -952,6 +1022,31 @@ public sealed class FleetTests : IAsyncLifetime
         await remoteHost.SendAsync(Events.SessionUpsert, Make.Session("late", updated: Make.T0.AddMinutes(5)));
 
         await Wait.UntilAsync(() => { lock (opened) { return opened.Contains("late"); } }, "the session to open");
+    }
+
+    // An offline machine with no cards of its own says when it was last seen (#7700): its row's words move on with
+    // the clock, never staler than the sweep left them, though nothing else on screen is changing.
+    [Fact]
+    public async Task An_offline_machines_last_seen_is_never_staler_than_the_sweep()
+    {
+        await BothMachinesAsync();
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("there"));
+        await Wait.UntilAsync(() => Card("there") is null && TestUi.Read(() => main.NeedsYou.Count) == 0, "the other machine's card gone");
+        // Past every card's seconds, so only the row's own clock could wake the sweep.
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Leave();
+        await Wait.UntilAsync(() => Remote().Offline, "the other machine to be offline");
+        var since = Remote().OfflineSince!.Value;
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(3);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            var drawn = Rows().Single(r => r.Key == "remote-id").Facts;
+            Assert.True(MainTests.Fresh(drawn, now => $"Last seen {Words.Ago(since, now)}", clock.GetUtcNow()), $"{drawn} at {clock.GetUtcNow() - since}");
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
     }
 
     [Fact]
@@ -1964,10 +2059,16 @@ public sealed class FleetTests : IAsyncLifetime
         public JsonElement? Seats { get; set; }
         int seatReads;
         public int SeatReads => Volatile.Read(ref seatReads);
-        public Task<JsonElement?> SeatsAsync(CancellationToken ct)
+        // While set, a seat read waits for it; SeatsReplied counts reads that have returned.
+        public TaskCompletionSource? SeatsHeld { get; set; }
+        int seatsReplied;
+        public int SeatsReplied => Volatile.Read(ref seatsReplied);
+        public async Task<JsonElement?> SeatsAsync(CancellationToken ct)
         {
             Interlocked.Increment(ref seatReads);
-            return Task.FromResult(Seats);
+            if (SeatsHeld is { } held) { await held.Task; }
+            Interlocked.Increment(ref seatsReplied);
+            return Seats;
         }
 
         public Task<string?> ForgetAsync(string machineId, CancellationToken ct)
@@ -2026,7 +2127,7 @@ public sealed class FleetTests : IAsyncLifetime
         public void Set(FleetState state, params (string Id, string Name)[] hosts)
         {
             State = state;
-            Hosts = [.. hosts.Select(h => new FleetHost(h.Id, h.Name))];
+            Hosts = [.. hosts.Concat(Always.Where(a => hosts.All(h => h.Id != a.Id))).Select(h => new FleetHost(h.Id, h.Name))];
             DropAbsent();
             Changed?.Invoke();
         }
@@ -2049,20 +2150,10 @@ public sealed class FleetTests : IAsyncLifetime
 
         public void Start() { }
 
-        // What the account's machines hand on, and the commands signed: (source, session, to).
-        public List<TransferSource> Sources { get; } = [];
+        // The commands signed: (source, session, to).
         public List<(string From, string Session, string To)> Signed { get; } = [];
-        // Holds every answer about sources until it completes: machines slow to answer.
-        public TaskCompletionSource? HoldSources { get; set; }
-        public int Asked;
-
-        public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct)
-        {
-            Interlocked.Increment(ref Asked);
-            if (HoldSources is { } hold) { await hold.Task; }
-            // As RelayFleetLink: nothing to ask the machines through while the relay is not up.
-            return State != FleetState.Connected ? [] : [.. Sources.Where(s => s.HostId != target)];
-        }
+        // Hosts online in every Set too: a machine that is there throughout.
+        public List<(string Id, string Name)> Always { get; } = [];
 
         public SignedCommand? SignTransfer(TransferSource from, string session, string to)
         {
@@ -2072,6 +2163,10 @@ public sealed class FleetTests : IAsyncLifetime
                 return new SignedCommand { Body = $"body{Signed.Count}", By = "by", Mac = "mac" };
             }
         }
+
+        // The machines whose key cannot be proved; any other's is, whether or not the channel here holds one.
+        public HashSet<string> Keyless { get; } = [];
+        public byte[]? TransferKey(string hostId, byte[]? proved) => Keyless.Contains(hostId) ? null : proved ?? [1];
 
         // This app's device id, the people's devices the relay lists, and the folder-trust answers
         // signed: (machine, question, choice, request).
@@ -2089,14 +2184,30 @@ public sealed class FleetTests : IAsyncLifetime
             }
         }
 
+        // The machines whose link is still coming up: a channel to one fails as the relay's does before its host answers.
+        public HashSet<string> Failing { get; } = [];
+
+        // Ends every channel open to a machine, as the relay does when its link to it drops.
+        public void Drop(string hostId)
+        {
+            List<IClientChannel> gone;
+            lock (open) { gone = [.. open.Where(o => o.Host == hostId).Select(o => o.Channel)]; open.RemoveAll(o => o.Host == hostId); }
+            foreach (var ch in gone) { _ = ch.DisposeAsync().AsTask(); }
+        }
+
         public async Task<IClientChannel> OpenAsync(string hostId, CancellationToken ct)
         {
+            lock (Failing) { if (Failing.Contains(hostId)) { throw new IOException("the machine's link is still coming up"); } }
             if (State != FleetState.Connected || !Hosts.Any(h => h.Id == hostId) || !Endpoints.TryGetValue(hostId, out var e)) { throw new HostNotRunningException("the machine is offline"); }
             IClientChannel ch = await LocalClient.ConnectAsync(e, TimeSpan.FromSeconds(1), ct);
             if (Through is { } through) { ch = through(hostId, ch); }
-            lock (open) { open.Add((hostId, ch)); }
+            lock (open) { open.Add((hostId, ch)); opened.Add(hostId); }
             return ch;
         }
+
+        // How many channels were opened to a machine: a look at what it offers opens none (#7708).
+        readonly List<string> opened = [];
+        public int OpenedTo(string hostId) { lock (open) { return opened.Count(h => h == hostId); } }
 
         // What each channel opened is seen through, when a test changes how it answers.
         public Func<string, IClientChannel, IClientChannel>? Through { get; set; }
@@ -2242,7 +2353,7 @@ public sealed class RelayFleetLinkTests
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_account_s_machines_that_hand_sessions_on_are_listed_with_their_keys_and_a_command_signed_for_one_is_theirs_alone()
+    public async Task A_command_signed_for_the_machine_a_session_is_on_is_theirs_alone_and_only_for_the_key_proved_for_it()
     {
         await using var relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(7, "octo");
@@ -2265,12 +2376,11 @@ public sealed class RelayFleetLinkTests
         link.Start();
         await Wait.UntilAsync(() => link.State == FleetState.Connected && link.Hosts.Count == 3, "the machines in presence", Patience);
 
-        // To bring one to the build server: the others are asked, and only the laptop hands it on.
-        var source = Assert.Single(await link.TransferSourcesAsync(server.Id, default));
-
-        Assert.Equal((laptop.Id, "Laptop", "Fix the flaky test"), (source.HostId, source.MachineName, Assert.Single(source.Resumable).Title));
-        Assert.Equal(laptop.Key.Public, source.Key);
-        var command = link.SignTransfer(source, session.Id, server.Id);
+        // What the laptop's link proved for it; another machine's key named as the laptop's is never signed for (#7708).
+        var source = new TransferSource(laptop.Id, "Laptop", laptop.Key.Public, [session]);
+        Assert.Null(link.SignTransfer(source with { Key = server.Key.Public }, session.Id, server.Id));
+        Assert.Null(link.SignTransfer(source with { Key = [] }, session.Id, server.Id));
+        var command = link.SignTransfer(source, session.Id, server.Id)!;
         var body = BlobFormat.FromBase64Url(command.Body)!;
         // Checked as the laptop checks it: the MAC from its own key and the app's.
         var expected = HMACSHA256.HashData(CommandMac.Key(laptop.Key, me.Public, Wire.DeviceId(me.Public), laptop.Id), body);

@@ -64,7 +64,20 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
 
     // #8527: whether the box shows, character for character, the start of the first `typed` characters of these words (the
     // most the sends so far put there), under the same wrap rules as HoldsExactly; a box whose spacing differs does not.
-    internal bool BeginsExactly(AgentKind agent, string words, int typed) => Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)], takeback: true) > 0;
+    // #8840: rows are read with their padding trimmed, so a space typed after the words reads as none. For Claude only the
+    // console's cursor proves where the box ends: just past the last row's words, plus at most the spaces the host typed next.
+    // #8962 review: that is the caret, not the input's end (a person's space stepped back over hides past it), so a withdrawal
+    // erases only up to the caret and checks the input's end before crediting the box as empty.
+    // #10593 review (Q40): Codex's row is read trimmed too, so its caret must also sit where the written words end.
+    internal bool BeginsExactly(AgentKind agent, string words, int typed, ScreenCell? cursor)
+    {
+        var mine = words[..Math.Clamp(typed, 0, words.Length)];
+        if (Consumed(agent, mine, takeback: true) is not (var at and > 0)) { return false; }
+        var last = agent == AgentKind.Claude ? Rows[^2] : Rows[0];
+        var drawn = Cells(last.Text[Math.Min(2, last.Text.Length)..]);
+        var spaces = mine.Length - at - mine.AsSpan(at).TrimStart(' ').Length;
+        return drawn >= 0 && cursor is { } c && c.Row == last.Row && c.Column >= 2 + drawn && c.Column <= 2 + drawn + spaces;
+    }
 
     // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
     int Consumed(AgentKind agent, string words, bool takeback = false)
@@ -81,6 +94,19 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
             if (i > 0 && agent == AgentKind.Codex) { while (at < words.Length && words[at] is ' ' or '\n') { at++; } }
             else if (i > 0)
             {
+                // #8504: Code wraps with wrap-ansi's trim:false; spaces fill a row, and only the overflow of a full row opens
+                // the next, drawn. Read the row above out to full width (its trailing spaces are not told from padding),
+                // then this row's leading spaces as typed.
+                if (line.StartsWith(' '))
+                {
+                    var pad = Rows[^1].Text.Length - 4 - Cells(previous);
+                    if (pad < 0 || Cells(previous) < 0 || Cells(words) < 0 || at + pad > words.Length || !words.AsSpan(at, pad).Trim(' ').IsEmpty) { return -1; }
+                    at += pad;
+                    if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return -1; }
+                    at += line.Length;
+                    previous = line;
+                    continue;
+                }
                 var rest = words[at..];
                 var gap = rest.StartsWith(' ') ? 1 : 0;
                 // Past a space, the whole next word must not have fit; cut without one, its next character.
@@ -134,7 +160,9 @@ public static class ClaudeComposer
     const string QueuedHint = "Press up to edit queued messages";
     internal static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null)
+    // `anyWords` reads a dialog phrase inside the box as typed words whatever they are, so a box is found only to be shown
+    // not to hold someone's words; it never proves a box safe to type or press into.
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null, bool anyWords = false)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
@@ -158,7 +186,7 @@ public static class ClaudeComposer
                 : content.Length == 0 || content == QueuedHint || IsPlaceholder(content) ? box with { Content = "", Empty = true, Caret = at }
                 : box;
         }
-        var proven = reserved is not null && box.Holds(reserved);
+        var proven = anyWords || (reserved is not null && box.Holds(reserved));
         for (var r = top; r < rows.Count; r++)
         {
             if (proven && r > top && r < bottom) { continue; }
@@ -201,7 +229,8 @@ public static class ClaudeComposer
 // Codex 0.165: the input row starts with '›' (U+203A) at the left edge, any wrapped lines
 // follow it, then a blank row, the status line and the footer. An empty box shows one of
 // several placeholders ("Ask Codex to do anything"), so whether it is empty is read from the
-// footer instead: "? for shortcuts" shows only while nothing is typed, idle or working.
+// footer instead: "? for shortcuts" is taken to show only while nothing is typed, idle or working
+// (not probed live; WithdrawAsync also requires the placeholder before it credits an empty box).
 //
 //   › Ask Codex to do anything
 //

@@ -326,6 +326,31 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.Recorded && end.State == DeliveryOfferState.Delivered && !end.Results.Contains(','), end.ToString());
     }
 
+    // #6805, owner Dec 11 (copilotBusyQueue off): the person's normal message to a working Copilot is enqueued at once with Ctrl+Q,
+    // also when the turn starts during the paste, and is submitted once (the turn ending after it never adds a second key). Agent
+    // mail still waits untyped, and an open question card is never typed over or answered: nothing is typed and the send waits.
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("turn-starts-in-paste")]
+    [InlineData("agent")]
+    [InlineData("question")]
+    public async Task An_owner_message_to_a_working_Copilot_is_queued_at_once_with_the_setting_off(string mode)
+    {
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(AgentKind.Copilot, mode == "turn-starts-in-paste" ? ComposerFault.ScreenChangePartway : ComposerFault.None,
+            from: new DeliverySender("person", Owner: mode != "agent"), passes: mode is "agent" or "question" ? 1 : 3, priority: new DeliveryPriorityRequest(),
+            setup: c => { console = c; if (mode != "turn-starts-in-paste") { c.Work(); } if (mode == "question") { c.Ask(); } });
+        end.AssertFloor();
+        if (mode is "agent" or "question")
+        {
+            Assert.True(end.NothingTyped && console!.Submits.Count == 0, end.ToString());
+            return;
+        }
+        Assert.Equal([SubmitKey.Queue], console!.Submits);
+        Assert.Equal(console.HostTyped, Assert.Single(console.Recorded));
+        Assert.True(end.Recorded && end.State == DeliveryOfferState.Delivered && !end.Parked, end.ToString());
+    }
+
     // One mailbox acceptance whose MAC no longer matches (its class rewritten), replayed as journal history: damage is host-wide.
     static DeliveryJournalRecord[] DamagedHistory()
     {
@@ -425,6 +450,7 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.SpaceEdit, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
@@ -577,15 +603,16 @@ public sealed class TypedDeliveryContractTests
     // Parked is the public lane error the PWA badges, separate from session status (#6566).
     // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null, string? Reason = null, bool TakenBack = false, bool Reoffered = false)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
-        // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
+        // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed, or, once
+        // taken back out (#8504), that it was offered again.
         public void AssertFloor()
         {
             Assert.False(ForeignSubmitted, ToString());
             Assert.True(State != DeliveryOfferState.Delivered || Recorded, ToString());
-            Assert.True(Recorded || NothingTyped || State == DeliveryOfferState.Unconfirmed && (Parked || Noticed), ToString());
+            Assert.True(Recorded || NothingTyped || State == DeliveryOfferState.Unconfirmed && (Parked || Noticed || TakenBack && Reoffered), ToString());
         }
 
         bool Delivered => Recorded && State == DeliveryOfferState.Delivered && !Parked;
@@ -595,14 +622,54 @@ public sealed class TypedDeliveryContractTests
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
         // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass. A stale idle
         // turn (#5922) clears by the next safe point, so the send must wait typing nothing and then deliver: typed into the turn,
-        // it ends delivered only after an unconfirmed notice and a recovery Enter.
+        // it ends delivered only after an unconfirmed notice and a recovery Enter. A handoff cut off part way whose words the
+        // host took back out (#8504) leaves an empty box and is offered again under a fresh id, which is as good as untyped.
         public bool MeetsContract => Fault == ComposerFault.StaleIdleTurn ? Delivered && !Noticed
             : Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
-            ? Delivered : NothingTyped || Parked;
+            ? Delivered : NothingTyped || Parked || TakenBack && Box.Length == 0 && Pending;
     }
 
+    // #6814: the lane's authority lost as the worker attaches for the submit, after the words went and with the composer rows
+    // unchanged. Main asked the fence only before the attach, so the Enter went and the agent recorded the send.
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Authority_lost_at_the_workers_attach_stops_the_next_chunk_and_leaves_the_send_unconfirmed(AgentKind agent)
+    {
+        var current = true;
+        var end = await DeliverAsync(agent, ComposerFault.None, current: () => current,
+            setup: c => c.Attaching = send => { if (send.Submit != SubmitKey.None && c.HostTyped.Length > 0) { current = false; } });
+        end.AssertFloor();
+        Assert.True(end is { Typed: true, Recorded: false, State: DeliveryOfferState.Unconfirmed }, end.ToString());
+    }
+
+    // #6814 (Copilot review): lost as the worker attaches for the first text chunk, or for a later one, the chunk is not
+    // typed and no submit key goes; Proceed, asked before the attach, still passed. Codex types its words as one chunk.
+    // Lost part way, the reason says what went and never "nothing was typed".
+    [Theory]
+    [InlineData(AgentKind.Claude, true)]
+    [InlineData(AgentKind.Codex, true)]
+    [InlineData(AgentKind.Claude, false)]
+    public async Task Authority_lost_at_the_attach_for_a_text_chunk_types_no_more_and_sends_no_submit(AgentKind agent, bool first)
+    {
+        var (current, hooked, typedBefore) = (true, false, (string?)null);
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(agent, ComposerFault.None, current: () => current, setup: c => (console = c).Attaching = send =>
+        {
+            if (hooked || send.Text.Length == 0 || (c.HostTyped.Length == 0) != first) { return; }
+            (current, hooked, typedBefore) = (false, true, c.HostTyped);
+        });
+        end.AssertFloor();
+        Assert.True(hooked, end.ToString());
+        Assert.Equal(typedBefore, console!.HostTyped);
+        Assert.Empty(console.Submits);
+        Assert.False(end.Recorded, end.ToString());
+        if (first) { Assert.False(end.Typed, end.ToString()); }
+        else { Assert.True(end is { Typed: true, State: DeliveryOfferState.Unconfirmed }, end.ToString()); Assert.True(end.Reason is { } why && !why.Contains("nothing was typed") && why.Contains("no longer proves the reserved text"), end.Reason); }
+    }
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null,
+        DeliveryPriorityRequest? priority = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -644,7 +711,7 @@ public sealed class TypedDeliveryContractTests
             results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
-        var offered = scheduler.Offer(request, id, sender, body, () => true);
+        var offered = scheduler.Offer(request, id, sender, body, current ?? (() => true), priority: priority);
         // Only a damaged history may refuse at the offer; every other case must be admitted as pending.
         if (history is null || offered.State != DeliveryOfferState.Refused)
         {
@@ -666,7 +733,9 @@ public sealed class TypedDeliveryContractTests
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
-            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code, Reason: queried.Reason,
+            TakenBack: state == DeliveryOfferState.Unconfirmed && queried.Reason?.StartsWith("taken-back-offered-again as ", StringComparison.Ordinal) == true,
+            Reoffered: notices.Any(n => n.Cause == DeliveryNoticeCause.Reoffered));
     }
 
     [Fact]

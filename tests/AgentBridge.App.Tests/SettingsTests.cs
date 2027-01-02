@@ -33,6 +33,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
         public string? Found = "0.2.0";
         public string? Ready { get; set; }
         public string? InstalledVersion => "0.1.0";
+        public string? SkippedPrerelease { get; set; }
+        public string Source { get; set; } = "";
         public Task<string?> CheckAsync() => CheckFails is { } e ? Task.FromException<string?>(e) : Task.FromResult(Found);
         // The percentages a download reports, as Velopack's do; by default only its end.
         public int[] Steps = [100];
@@ -100,6 +102,28 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
+
+    // #759 W7: the order-sync switch is the connected account's choice; none connected sets nothing, and the old global one is no one's.
+    [Fact]
+    public void The_order_sync_switch_is_the_connected_accounts_choice()
+    {
+        var roaming = new OrderRoaming(new SessionOrder(null), new FakeTimeProvider(Make.T0), () => true, () => { });
+        settings.FollowRoaming(roaming);
+        settings.PreferencesChanged += () => roaming.SetOptedIn(settings.SyncOrderAccounts);
+        settings.SyncOrder = true;
+        Assert.Equal((false, false, true), (settings.SyncOrder, settings.CanSyncOrder, prefs.SyncOrderAccounts is null));
+        var relay = new RelayAccountRecords(() => null);
+        roaming.Connected(relay, null, "A");
+        settings.SyncOrder = true;
+        Assert.Equal((true, true, true), (settings.SyncOrder, roaming.Enabled, prefs.SyncOrderAccounts!.SequenceEqual(["A"])));
+        roaming.Connected(relay, null, "B");
+        Assert.Equal((false, false, true), (settings.SyncOrder, roaming.Enabled, settings.CanSyncOrder));
+        roaming.Connected(relay, null, "A");
+        Assert.Equal((true, true), (settings.SyncOrder, roaming.Enabled));
+        var old = Path.Combine(app, "old-prefs.json");
+        File.WriteAllText(old, """{"syncOrder":true,"toasts":false}""");
+        Assert.Equal((true, false), (AppPreferences.Load(old).SyncOrderAccounts is null, AppPreferences.Load(old).Toasts));
+    }
 
     [Theory]
     [InlineData("", "Agent title", "Agent title")]
@@ -203,6 +227,36 @@ public sealed partial class SettingsTests : IAsyncLifetime
         settings.VerificationWorkspace = Assert.Single(settings.VerificationWorkspaces);
         settings.VerificationProfile = settings.VerificationProfiles.Single(p => p.Value == "work");
         return settings.CaptureVerificationSelection();
+    }
+
+    // B2 (#7697): Load choices shares the host's launch.options cache with the Launch page: asked again only once a notice names a change.
+    [Fact]
+    public async Task Verification_choices_come_from_the_hosts_kept_answer_while_it_announces_its_changes()
+    {
+        host.Capabilities.Add(LaunchProtocol.Notice);
+        host.On(LaunchProtocol.Options, _ => VerificationOptions());
+        await Connected();
+        await host.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => connection.Can(LaunchProtocol.Notice), "the notices");
+        // A connect-time gap or reconnect can overtake the first answer, which then rightly asks again; count from a fresh one.
+        for (var tries = 0; tries < 50; tries++)
+        {
+            await settings.LoadVerificationChoicesAsync();
+            if (connection.LaunchOptionsCache.Fresh(true)) break;
+            await Task.Delay(100);
+        }
+        Assert.True(connection.LaunchOptionsCache.Fresh(true), "a fresh launch.options answer");
+        var asked = OptionsAsked();
+        await settings.LoadVerificationChoicesAsync();
+        Assert.Equal(asked, OptionsAsked());
+        Assert.Single(settings.VerificationAgents);
+
+        await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 2 });
+        await Wait.UntilAsync(() => !connection.LaunchOptionsCache.Fresh(true), "the notice");
+        await settings.LoadVerificationChoicesAsync();
+        Assert.True(OptionsAsked() > asked, "the notice should make Load choices ask again");
+
+        int OptionsAsked() => host.Received.Count(r => r.Op == LaunchProtocol.Options);
     }
 
     [Fact]
@@ -3074,6 +3128,23 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(stoppedFirst);
     }
 
+    // #9043 Q2: Settings' Install is a person's press, so its stop asks to go over a turn past the person's wait;
+    // the host still never installs over a keeper running past it (#10128).
+    [Fact]
+    public async Task Settings_install_is_a_persons_press_that_goes_over_turns_past_the_persons_wait()
+    {
+        await Connected();
+
+        await settings.CheckForUpdatesAsync();
+        await settings.InstallUpdateAsync();
+
+        Assert.True(updater.Applied);
+        var stop = Assert.Single(host.Sent(HostOps.Stop));
+        Assert.True(stop.TryGetProperty("overTurns", out var o) && o.ValueKind == System.Text.Json.JsonValueKind.True);
+        Assert.Equal(HostStopRequest.PersonTurnWait,
+            TimeSpan.Parse(stop.GetProperty("turnWait").GetString()!, System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     [Fact]
     public async Task A_check_GitHub_is_limiting_says_when_the_next_one_is_as_the_status_not_as_an_error_or_up_to_date()
     {
@@ -3124,6 +3195,76 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(AppUpdateViewModel.DidNotInstall(why, again: true), settings.UpdateStatus);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    public async Task A_check_that_skipped_a_newer_pre_release_does_not_say_up_to_date()
+    {
+        await Connected();
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await settings.CheckForUpdatesAsync();
+        Assert.Equal("Running 0.1.0; 0.3.0 is a pre-release, which this machine does not take while Include pre-releases is off.", settings.UpdateStatus);
+    }
+
+    // Copilot on 7d7c2e26: the no-update line a check here wrote follows a background check since, both ways, rather than
+    // comparing its text with one computed from the newer check's answer.
+    [Theory]
+    [InlineData(null, "0.3.0", null, "skipped 0.3.0")]
+    [InlineData("0.3.0", "0.4.0", null, "skipped 0.4.0")]
+    [InlineData("0.3.0", null, null, "Up to date (0.1.0).")]
+    [InlineData("0.3.0", null, "0.2.0", "Version 0.2.0 has been found since; check for updates again.")]
+    public async Task A_no_update_line_from_a_check_here_follows_what_a_background_check_finds_since(string? before, string? after, string? found, string expected)
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        (updater.Found, updater.SkippedPrerelease) = (null, before);
+        await page.CheckForUpdatesAsync();
+
+        (updater.Found, updater.SkippedPrerelease) = (found, after);
+        await observed.CheckAsync();
+        page.UpdatesChanged();
+
+        Assert.Equal(expected.StartsWith("skipped ") ? AppUpdateViewModel.SkippedLine("0.1.0", expected[8..]) : expected, page.UpdateStatus);
+    }
+
+    // Only while the line still says what the check here did: a later check here that failed keeps its own line.
+    [Fact]
+    public async Task A_failed_check_here_keeps_its_line_over_a_background_check_since()
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        updater.Found = null;
+        await page.CheckForUpdatesAsync();
+        updater.CheckFails = new AgentBridge.Host.Core.Updates.ReleaseDiscoveryException("GitHub could not be reached.", DateTimeOffset.UtcNow, limited: false);
+        await page.CheckForUpdatesAsync();
+
+        (updater.CheckFails, updater.SkippedPrerelease) = (null, "0.3.0");
+        await observed.CheckAsync();
+        page.UpdatesChanged();
+
+        Assert.StartsWith("GitHub could not be reached.", page.UpdateStatus);
+    }
+
+    // Copilot on 7d7c2e26: a check that fails after the release list was read keeps the last finished check's skipped
+    // pre-release, as it keeps Found; either change of source drops it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_check_keeps_the_skipped_pre_release_the_last_finished_one_found_until_the_source_changes(bool feed)
+    {
+        var observed = new ObservedUpdater(updater);
+        (updater.Found, updater.SkippedPrerelease) = (null, "0.3.0");
+        await observed.CheckAsync();
+        (updater.SkippedPrerelease, updater.CheckFails) = ("0.4.0", new IOException("the feed could not be read"));
+        await Assert.ThrowsAsync<IOException>(() => observed.CheckAsync());
+        Assert.Equal("0.3.0", observed.SkippedPrerelease);
+
+        if (feed) { updater.Source = "elsewhere"; _ = observed.Source; } else { observed.SourceChanged(); }
+
+        Assert.Null(observed.SkippedPrerelease);
     }
 
     [Fact]

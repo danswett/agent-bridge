@@ -134,6 +134,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         machine.ProofOf["0.1.5"] = After(Second, new(true, true, true, RelayConnected: false, ["session 7f3a"]));
         var outcome = Switch(old);
         Assert.Equal(SwitchResult.Switched, outcome.Result);
+        Assert.Equal(SwitchResult.Switched, outcome.Result);
         Assert.Equal("updated to 0.1.5; the relay is not connected yet; not re-attached: session 7f3a", outcome.Said);
         Assert.Equal(X, machine.Record.Current);
     }
@@ -147,6 +148,55 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         var outcome = Switch(old);   // Pump fails the test if the sequence is waiting on anything but the clock
         Assert.Equal(SwitchResult.Returned, outcome.Result);
         Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.Elapsed);
+    }
+
+    [Theory]
+    [InlineData("the ask")]
+    [InlineData("the read")]
+    public void A_host_call_that_never_returns_does_not_hold_the_switch_past_its_deadline(string held)
+    {
+        var old = machine.Run(P, N);
+        using var release = new ManualResetEventSlim();
+        void Hold() { machine.Calls.Hold(); release.Wait(TimeSpan.FromSeconds(30)); }
+        if (held == "the ask") { machine.OnAsk = (_, _) => { Hold(); return Task.CompletedTask; }; }
+        else { machine.ProofOf["0.1.5"] = _ => { Hold(); return Task.FromResult<Proof?>(FakeHostProcesses.Serving); }; }
+        try
+        {
+            // Off the test thread: a switch that makes the call itself would not even hand back its task.
+            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old)));
+            Assert.Equal(HostSwitcher.HandOver, machine.At($"end {old.Pid}"));
+            Assert.Equal(held == "the ask" ? SwitchResult.Switched : SwitchResult.Returned, outcome.Result);
+            if (held == "the read") { Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.At("start 0.1.4")); }
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public void A_previous_version_that_exits_as_soon_as_it_is_started_again_is_unfinished_not_returned()
+    {
+        var old = machine.Run(P, N);
+        machine.ExitsAtStart.UnionWith(["0.1.5", "0.1.4"]);
+        var outcome = Switch(old);
+        Assert.Equal(SwitchResult.Unfinished, outcome.Result);
+        Assert.Equal("could not switch to 0.1.5: its host exited before it proved itself. 0.1.4 was started again but exited at once; "
+            + "the next look starts it (failed proof 1 of 3)", outcome.Said);
+        Assert.Empty(machine.AliveNow);
+    }
+
+    [Fact]
+    public void A_host_that_exits_while_its_serving_proof_is_read_has_not_proved_itself()
+    {
+        var old = machine.Run(P, N);
+        machine.ProofOf["0.1.5"] = _ =>
+        {
+            machine.Processes.Single(p => p.Version.Version == "0.1.5").Ended = true;
+            return Task.FromResult<Proof?>(FakeHostProcesses.Serving);
+        };
+        var outcome = Switch(old);
+        Assert.Equal(SwitchResult.Returned, outcome.Result);
+        Assert.StartsWith("could not switch to 0.1.5: its host exited before it proved itself. Still on 0.1.4", outcome.Said);
+        Assert.Equal(N, machine.Record.Current);
+        Assert.Equal("0.1.4", Assert.Single(machine.AliveNow).Version.Version);
     }
 
     [Fact]
@@ -185,5 +235,55 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal((SwitchResult.Unfinished, TimeSpan.Zero), (outcome.Result, machine.Elapsed));
         Assert.Empty(machine.Journal);
         Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
+    }
+
+    [Fact]
+    public void A_repair_to_current_cut_short_after_the_start_leaves_its_proof_owed_to_the_next_look()
+    {
+        machine.Record = new InstallState(X, N, null, 1, []);
+        var old = machine.Run(P, N);
+        machine.CrashAfter = "start:1";
+        Assert.Throws<FakeHostProcesses.Crashed>(() => Switch(old));
+        machine.PowerBackOn();
+
+        var onX = Assert.Single(machine.AliveNow).Seen;
+        Assert.Equal(new Step.Switch(P, X, onX), Reconcile.Next(machine.Seen(P, null, N, X)));
+        var outcome = Switch(onX);
+        Assert.Equal((SwitchResult.Switched, "default's host is on 0.1.5"), (outcome.Result, outcome.Said));
+        Assert.Equal(new Step.Nothing("up to date (0.1.5)"), Reconcile.Next(machine.Seen(P, null, N, X)));
+    }
+
+    [Fact]
+    public void An_old_host_that_leaves_while_the_ask_is_still_being_made_is_gone_from_that_moment()
+    {
+        var old = machine.Run(P, N);
+        using var release = new ManualResetEventSlim();
+        machine.OnAsk = (host, _) => { host.ExitsAt = machine.Time.GetUtcNow() + 0.4 * Second; machine.Calls.Hold(); release.Wait(TimeSpan.FromSeconds(30)); return Task.CompletedTask; };
+        machine.ProofOf["0.1.5"] = After(0.7 * Second);
+        try
+        {
+            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old)));
+            Assert.Equal(0.4 * Second, machine.At("start 0.1.5"));
+            Assert.Equal((SwitchResult.Switched, false, (TimeSpan?)(0.7 * Second)), (outcome.Result, outcome.EndedByForce, outcome.HostAway));
+        }
+        finally { release.Set(); }
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public void A_wall_clock_set_back_or_forward_moves_neither_the_three_nor_the_twenty_seconds(int hours)
+    {
+        var old = machine.Run(P, N);
+        var step = TimeSpan.FromHours(hours);
+        machine.OnAsk = (_, _) => { machine.Time.Step(step); return Task.CompletedTask; };
+        var read = 0;
+        machine.ProofOf["0.1.5"] = _ => { if (read++ == 0) { machine.Time.Step(step); } return Task.FromResult<Proof?>(null); };
+
+        var outcome = Switch(old);
+
+        Assert.Equal(HostSwitcher.HandOver, machine.At($"end {old.Pid}"));
+        Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.At("start 0.1.4"));
+        Assert.Equal((SwitchResult.Returned, (TimeSpan?)HostSwitcher.ProofWithin), (outcome.Result, outcome.HostAway));
     }
 }
