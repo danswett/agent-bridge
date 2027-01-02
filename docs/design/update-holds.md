@@ -30,6 +30,14 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
 - **Sites** are files, without line numbers. Where a row names no file, the audit's
   own words stand.
 
+## How long the host may be away (D8, as amended)
+
+#8397's decision D8 bounds the time without a host: a normal update leaves the host away
+for no more than 5 s. The owner amended it on #10737: a failed update may leave the host
+away until the new one's 20 s proof timeout (#8403) runs out and the previous version
+is started again by itself. The 20 s bound is kept; the window's own 5 s bound is
+unchanged.
+
 
 ## Host will not move after a slot switch
 
