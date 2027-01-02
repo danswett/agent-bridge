@@ -111,6 +111,26 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Null(installed.McpShimProblem);
     }
 
+    // #8713 review: a runtime copy that could not be prepared is said and not kept, so the next use tries it again.
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public async Task A_runtime_copy_that_could_not_be_prepared_is_said_and_tried_again()
+    {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
+        Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+        var logged = new List<string>();
+        installed.McpLog = logged.Add;
+        var tries = 0;
+        installed.RuntimeCopier = (_, log) => { tries++; log("MCP host runtime copy unavailable (test)"); return null; };
+
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+        AssertShimEntry(install);
+        Assert.Null(installed.McpShimProblem);
+        installed.RefreshMcpPointer();
+
+        Assert.Equal(2, tries);
+        Assert.Contains("MCP host runtime copy unavailable (test)", logged);
+    }
     // Release gate (#7559): with mcp.shim unset, an installed host registers itself, never the shim, and says why with the fixed code.
     [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public async Task With_mcp_shim_unset_an_installed_host_registers_itself_not_the_shim()

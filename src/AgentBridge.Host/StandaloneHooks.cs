@@ -449,6 +449,9 @@ public sealed partial class StandaloneHooks(
     // Where each such reason is said as it happens (the host's log, or setup's stderr), so setup at any time is logged, not only startup.
     internal Action<string>? McpLog { get; set; }
 
+    // Prepares this host's runtime copy for the shim's pointer (McpShimStage.RuntimeCopy; a test replaces it).
+    internal Func<string, Action<string>, string?> RuntimeCopier { get; set; } = McpShimStage.RuntimeCopy;
+
     // The command agents' CLIs run as this profile's MCP server (McpShimStage): the host itself unless config.json's mcp.shim is true (it is
     // off by default; read each time), though the shim is still staged so its pointer follows this host for any registration still on it.
     internal McpCommand Mcp()
@@ -470,11 +473,16 @@ public sealed partial class StandaloneHooks(
         // (#8397): after one update Claude's config still ran a copy no record named, the copy was removed, and every
         // Claude session's MCP server failed to start for a day with nothing saying so. A config that cannot be read
         // may name any copy, so nothing is removed then.
-        var command = McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
+        var folder = Path.GetDirectoryName(Path.GetFullPath(hookSource))!;
+        Action<string> log = problem => { McpShimProblem = problem; McpLog?.Invoke(problem); };
+        var runtimeSaid = false;
+        Action<string> said = line => { runtimeSaid = true; McpLog?.Invoke(line); };
+        var command = McpShimStage.Prepare(profile, folder,
             new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json")))
                 .Concat(McpConfigs().Select(OwnershipText)),
-            problem => { McpShimProblem = problem; McpLog?.Invoke(problem); });
-        if (McpShimProblem is null) { mcp = command; }
+            log, () => RuntimeCopier(folder, said), said);
+        // A runtime copy that could not be prepared or hashed is not kept either, so the next use tries it again (#8713 review).
+        if (McpShimProblem is null && !runtimeSaid) { mcp = command; }
         return command;
     }
 
