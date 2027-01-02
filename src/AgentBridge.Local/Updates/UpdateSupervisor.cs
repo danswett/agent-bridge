@@ -41,7 +41,9 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 if (hosts.Start(start.Profile, start.Version) is null) { log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}"); }
                 break;
             case Step.Switch to:
-                await new HostSwitcher(hosts, Write, time, log) { Poll = Poll }.RunAsync(to.Profile, state!, to.To, to.Old, ct).ConfigureAwait(false);
+                // A fallback is started only from a folder this look saw verify (#10777).
+                await new HostSwitcher(hosts, Write, time, log) { Poll = Poll }.RunAsync(to.Profile, state!, to.To, to.Old,
+                    v => folders.Any(f => f.Verifies && Reconcile.SameFolder(f.Version.Folder, v.Folder)), ct).ConfigureAwait(false);
                 break;
             case Step.Nothing nothing:
                 log($"supervisor: {nothing.Why}");

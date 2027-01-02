@@ -72,6 +72,27 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.DoesNotContain(machine.Effects, e => e.StartsWith("start") || e.StartsWith("end"));
     }
 
+    // #10777: a repair whose host fails its proof falls back only to a folder the look saw verify. The previous version's
+    // folder is there but its verification is not, so current is started again instead.
+    [Fact]
+    public void A_failed_repair_never_starts_a_previous_version_whose_folder_the_look_did_not_see_verify()
+    {
+        Directory.CreateDirectory(Path.Combine(root, Works.Folder));
+        Verified(Broken);
+        var before = InstallStateFile.Write(root, null, new(Broken, Works, null, 0, [])).Written!;
+        var machine = new FakeHostProcesses(before);
+        machine.Run("default", Works);
+        machine.ProofOf[Broken.Version] = _ => Task.FromResult<Proof?>(null);
+
+        var step = machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10) }.LookAsync());
+
+        Assert.IsType<Step.Switch>(step);
+        Assert.DoesNotContain($"start {Works.Version}", machine.Effects);
+        Assert.Equal(Broken, Assert.Single(machine.AliveNow).Version);
+    }
+
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()
