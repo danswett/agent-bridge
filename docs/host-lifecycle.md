@@ -349,7 +349,8 @@ It runs on every start, beside it and never in its way: it reads what the host a
 pass once the host serves (only a pass after that counts), its store reads run off
 its own look, and it looks four times a second until it is final (all three proved and every headless session's keeper
 registered) or for 20 s. `host.proof` answers it at any moment ([local-pipe.md](protocol/local-pipe.md)), and it is also
-written to `host-proof.<profile>.json` in the installation's root, replaced on each change and then left alone. Dark: all
+written to `host-proof.<profile>.json` in the installation's root (each dot in the profile's name written as `~`, so no
+profile's file is another's with a suffix, #10807), replaced on each change and then left alone. Dark: all
 of this happens only where `update-owner.json` names the supervisor; elsewhere no report runs and `host.proof` answers
 `unknown op`. The host never reads the file, and nothing in the host waits for the report or for the relay.
 
@@ -376,3 +377,17 @@ It runs only where `update-owner.json` in the installation's root names the supe
 op is `unknown op`. Before the supervisor may call it (#8405), #8796 must land: a restart committed just before the ask,
 a legacy `host.stop` already waiting for the fence, a 1 s drain while another stop holds it, and typing workers that
 outlive the host.
+
+## The supervisor's hands on the host (#6527; not in use yet)
+
+`SupervisorHosts` (`AgentBridge.App.Core`) is the real `IHostProcesses`: what the update supervisor does to a host, and
+which hosts it sees. It starts `agent-bridge-host serve --profile <p>` itself, only from a version folder of its own
+installation (`slots\<version>-<sha256>`, never `current\`, never through a link anywhere on its path, and only while its
+payload passes a launch's check, `InstallStateFile.Pin`, whose files the supervisor holds until it sees that host gone), with no launcher job and no stop-marker
+check. It sees this installation's serving hosts (not `mcp`, keeper or CLI runs of the same image), each by pid and exact
+start (`HostStart`); one it cannot read whole, or a host whose image it cannot read unless provably another user's
+(`ProcessOwnership`: the same user's host in another session is read and listed), makes the list unknown. It reads a host's
+proof from `host.proof`, else from `host-proof.<profile>.json`, and either counts only from that exact process of that
+profile. It asks `host.handover` on a connection only after `host.proof` on that same connection has shown that the process on the pipe is
+the host being asked; a host without the op, or that does not say it is leaving, is ended at 3 s as any other. A process
+it cannot look at counts as running, and it is ended only by its exact start. Nothing calls it yet.

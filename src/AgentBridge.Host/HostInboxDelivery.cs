@@ -192,6 +192,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            // Copilot on #10796: a host handing over admits no new cancel; one it already took is told its outcome, as a reply is.
+            if (Leaving?.Invoke() == true) { return InboxReplies.Replay(store, key, session, origin) ?? new(AnswerOutcome.Busy, HandingOver); }
             if (store.OwnerOf(session) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, "inbox:not-owned"); }
             return new InboxReplies(owner, () => store, s => _ = WakeAsync(s), clock).Cancel(session, key, turn, epoch, origin);
         }

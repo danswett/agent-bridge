@@ -52,6 +52,31 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(Works, InstallStateFile.Read(root).State!.Current);
     }
 
+    // #8398: once a switch is over, the look writes its line to the log and its record beside the install record.
+    [Fact]
+    public void A_look_that_switches_logs_the_switch_line_and_keeps_its_record_beside_the_install_record()
+    {
+        Verified(Works);
+        Verified(Broken);
+        var before = InstallStateFile.Write(root, null, new(Works, null, null, 0, [])).Written!;
+        var machine = new FakeHostProcesses(before);
+        machine.OnAsk = (host, _) => { host.ExitsAt = machine.Time.GetUtcNow(); return Task.CompletedTask; };
+        machine.ProofOf[Broken.Version] = ran => Task.FromResult(ran >= TimeSpan.FromSeconds(6) ? FakeHostProcesses.Serving : null);
+        machine.Run("default", Works);
+        var log = new List<string>();
+
+        machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
+            machine.Time, log.Add) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+
+        var path = InstallStateFile.SwitchPath(root, "default")!;
+        var line = SwitchRecord.Summarize(SwitchRecord.Read(path)!).Line;
+        Assert.StartsWith("switch: host away 6.0 s, slow (over 5 s) (hand-over 0.0 of 3:", line);
+        Assert.Equal(line, Assert.Single(log, l => l.StartsWith("switch: host away", StringComparison.Ordinal)));
+        Assert.Equal(line, SwitchRecord.Summarize(Assert.Single(SwitchRecord.History(path))).Line);
+        Assert.Equal(Broken, InstallStateFile.Read(root).State!.Current);
+    }
+
     // The record lost after an update (damaged, or never written by an older launcher): the look rebuilds it from the
     // verified folders and the host's own folder, and touches no host.
     [Fact]
@@ -91,6 +116,35 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.IsType<Step.Switch>(step);
         Assert.DoesNotContain($"start {Works.Version}", machine.Effects);
         Assert.Equal(Broken, Assert.Single(machine.AliveNow).Version);
+    }
+
+    // #10799: 32 proofs owed by profiles a person has since stopped filled the record, and nothing would ever prove them,
+    // so the repair of a listed profile's missing host could not be written. A full record makes room from unlisted profiles.
+    [Fact]
+    public void Owed_proofs_of_profiles_no_longer_listed_do_not_stop_a_missing_host_being_repaired()
+    {
+        Verified(Works);
+        string[] stopped = [.. Enumerable.Range(1, InstallStateFile.MostOwedProofs).Select(i => $"stopped{i:D2}")];
+        var before = InstallStateFile.Write(root, null, new InstallState(Works) with { Unproven = stopped }).Written!;
+        var machine = new FakeHostProcesses(before);
+
+        Assert.Equal(new Step.Switch("default", Works, null), Look(machine));
+        Assert.Equal(("default", Works), (Assert.Single(machine.AliveNow).Seen.Profile, machine.AliveNow.Single().Version));
+        // Room for the one new debt came from the oldest stopped profile's, and default has since proved itself.
+        Assert.Equal(stopped[1..], InstallStateFile.Read(root).State!.Unproven);
+    }
+
+    // A profile missing from one look may only be missing from what was observed: while the record has room, its debt stays.
+    [Fact]
+    public void An_unlisted_profiles_owed_proof_survives_a_look_while_the_record_has_room()
+    {
+        Verified(Works);
+        var before = InstallStateFile.Write(root, null, new InstallState(Works) with { Unproven = ["unseen"] }).Written!;
+        var machine = new FakeHostProcesses(before);
+
+        Assert.Equal(new Step.Switch("default", Works, null), Look(machine));
+        Assert.Equal("default", Assert.Single(machine.AliveNow).Seen.Profile);
+        Assert.Equal(["unseen"], InstallStateFile.Read(root).State!.Unproven);
     }
 
     // A folder with one file, its package, and the kept verification SlotPointer.Remember writes for them, then `damage`.
