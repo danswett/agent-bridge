@@ -131,8 +131,8 @@ public static partial class HaShadow
         {
             return "launch card not compared (the shadow takes no launch options)";
         }
-        // The update buttons are served only by a host its updater installed, which a shadow beside
-        // the daemon does not stand in for: it looks for no release.
+        // The daemon's update buttons, which this host never serves (#8411): by design, and a shadow
+        // looks for no release either.
         foreach (var part in new[] { "/install_update/", "/check_updates/" })
         {
             if (topic.Contains(part, StringComparison.Ordinal)) { return "update buttons not compared (the shadow looks for no release)"; }
