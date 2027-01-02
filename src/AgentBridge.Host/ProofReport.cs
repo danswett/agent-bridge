@@ -1,0 +1,157 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Local;
+using AgentBridge.Local.Updates;
+
+namespace AgentBridge.Host;
+
+// What ProofReport reads of the running host. Each is something the host already holds or does: the report opens nothing
+// of its own but one connection to the host's own pipe.
+sealed record ProofInputs
+{
+    public required string Version { get; init; }
+    public required string Payload { get; init; }
+    public required string Profile { get; init; }
+    // The host has opened everything it opens before it serves, and serves (HostStartGate).
+    public required Func<bool> Serving { get; init; }
+    public required Func<CancellationToken, Task<bool>> PipeAnswers { get; init; }
+    // One whole discovery pass (ISessionSource.CaptureStopSafety): the sessions that were running are listed again.
+    public required Func<SessionStopSafetySnapshot?> Pass { get; init; }
+    public required Func<string, bool> Headless { get; init; }
+    // The sessions whose keeper has registered with this host.
+    public required Func<IReadOnlyCollection<string>> KeeperSessions { get; init; }
+    public required Func<RelayState> Relay { get; init; }
+    public Func<string?> StoreFault { get; init; } = () => null;
+    public Func<(int Pid, long Started)> Self { get; init; } = () =>
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return (self.Id, HostStart.Of(self.StartTime));
+    };
+    public TimeProvider Time { get; init; } = TimeProvider.System;
+}
+
+// #8403 (epic #8397): the host's proof that it serves, said on every start (HostProof says what each member means and
+// why #7279's report was reshaped). It runs beside the start, never in its way: nothing waits for it, it reads what the
+// host already holds, and the host never reads its own report back to decide anything.
+//
+// It looks every Poll until the report is final: the pipe answers, a whole discovery pass has listed the sessions, and
+// every headless session's keeper has registered; or Within is over, and then whatever is still missing is said by name.
+// The relay is read at each look and never waited for. A keeper that is not back is named, not failed on: keepers come
+// back on their own clock (11 to 23 s measured), which is outside what a new host controls.
+sealed class ProofReport(ProofInputs host, Action<string> log)
+{
+    // #8403's bound: the supervisor gives a new host this long to prove itself (HostSwitcher.ProofWithin, #9510).
+    public static readonly TimeSpan Within = TimeSpan.FromSeconds(20);
+    static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
+    static readonly TimeSpan PipeWait = TimeSpan.FromSeconds(5);
+
+    // Names this process from the first answer, so host.proof never says pid 0 to a caller that binds on it.
+    HostProof current = First(host);
+
+    static HostProof First(ProofInputs host)
+    {
+        var (pid, started) = host.Self();
+        return new(host.Version, InstallStateFile.FolderOf(host.Payload), host.Profile, pid, started, host.Time.GetUtcNow(), false,
+            false, false, false, RelayState.Off, 0, 0, []);
+    }
+
+    // What is known now, with the relay as it is this moment.
+    public HostProof Now() => Volatile.Read(ref current) with { Relay = host.Relay() };
+
+    public static ProofReport Start(ProofInputs host, Action<string> log, CancellationToken stopping)
+    {
+        var report = new ProofReport(host, log);
+        _ = Task.Run(() => report.RunAsync(stopping), CancellationToken.None);
+        return report;
+    }
+
+    // Never throws: a report that fails says so in the log and leaves the last one standing.
+    internal async Task RunAsync(CancellationToken stopping)
+    {
+        try
+        {
+            var time = host.Time;
+            var began = time.GetTimestamp();
+            // Whether each session of the last whole pass is headless, as far as that could be read: reconciled with every
+            // pass, so a session a later pass adds is asked about and one it drops is forgotten.
+            Dictionary<string, bool> kinds = [];
+            // Both store reads run off the look, one at a time: a store that blocks (InboxStore.Open waits on its mutex)
+            // leaves its answer unread, never the report late. Until a keeper read lands, the last one stands.
+            Task<(string Id, bool? Headless)[]>? reading = null;
+            Task<IReadOnlyCollection<string>>? keeping = null;
+            IReadOnlyCollection<string> back = [];
+            SessionStopSafetySnapshot? seen = null;
+            string? last = null;
+            var pipe = false;
+            while (true)
+            {
+                var left = Within - time.GetElapsedTime(began);
+                var serving = host.Serving();
+                if (serving && !pipe && left > TimeSpan.Zero) { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false); }
+                // A pass under way says nothing new: the last whole one stands.
+                var pass = serving ? (seen = host.Pass() ?? seen) : null;
+                string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
+                if (reading is { IsCompleted: true })
+                {
+                    foreach (var (id, known) in reading.IsCompletedSuccessfully ? reading.Result : []) { if (known is { } k) { kinds[id] = k; } }
+                    reading = null;
+                }
+                foreach (var gone in kinds.Keys.Except(ids).ToArray()) { kinds.Remove(gone); }
+                string[] unsure = [.. ids.Where(id => !kinds.ContainsKey(id))];
+                if (reading is null && unsure.Length > 0) { reading = Task.Run(() => unsure.Select(id => (id, IsHeadless(id))).ToArray(), CancellationToken.None); }
+                if (keeping is { IsCompleted: true })
+                {
+                    if (keeping.IsCompletedSuccessfully) { back = keeping.Result; }
+                    keeping = null;
+                }
+                keeping ??= Task.Run(host.KeeperSessions, CancellationToken.None);
+                var awaited = ids.Where(id => kinds.GetValueOrDefault(id) && !back.Contains(id)).ToArray();
+                List<string> unresolved = [];
+                if (pass?.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
+                if (host.StoreFault() is { } fault) { unresolved.Add($"inbox store: {fault}"); }
+                unresolved.AddRange((pass?.Sessions ?? []).Where(s => s.Process is not { Id: > 0 }).Select(s => $"session {s.Session.Id}: its process is unknown"));
+                unresolved.AddRange(awaited.Select(id => $"session {id}: its keeper has not registered"));
+                unresolved.AddRange(unsure.Select(id => $"session {id}: whether it is headless could not be read"));
+                if (unresolved.Count > HostProof.MostUnresolved)
+                { unresolved = [.. unresolved.Take(HostProof.MostUnresolved - 1), $"and {unresolved.Count - HostProof.MostUnresolved + 1} more"]; }
+                left = Within - time.GetElapsedTime(began);
+                var final = left <= TimeSpan.Zero || (pipe && pass is not null && awaited.Length == 0 && unsure.Length == 0);
+                var proof = new HostProof(host.Version, current.Folder, host.Profile, current.Pid, current.Started, time.GetUtcNow(), final, pipe, serving,
+                    pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved);
+                // Said again only when something in it changed, so a start says it a handful of times and then never again.
+                var now = $"{final}{pipe}{serving}{proof.Reattached}{proof.Relay}{proof.Sessions}{proof.Keepers}|{string.Join('|', unresolved)}";
+                if (now != last)
+                {
+                    last = now;
+                    Volatile.Write(ref current, proof);
+                }
+                if (final)
+                {
+                    var served = proof.ToProof();
+                    log($"proof: {(served.Serving ? "serving" : $"not serving ({served.Missing})")} {time.GetElapsedTime(began).TotalSeconds:0.0} s after it began: {proof.Sessions} session(s), "
+                        + $"{proof.Keepers} keeper(s), relay {proof.Relay.ToString().ToLowerInvariant()}{(unresolved.Count == 0 ? "" : $"; unresolved: {string.Join("; ", unresolved)}")}");
+                    return;
+                }
+                await Task.Delay(Poll, time, stopping).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"proof: the report stopped ({e.GetType().Name}); what it last said stands"); }
+    }
+
+    // A session whose input is its inbox is a headless one. One that cannot be read is null: asked again at the next
+    // look, never taken as typed. A store that cannot be read is said by StoreFault, not here.
+    bool? IsHeadless(string session)
+    {
+        try { return host.Headless(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    // One bounded try: no answer in the wait, or a failure, is "not yet", and the next look tries again.
+    async Task<bool> AnswersAsync(TimeSpan wait, CancellationToken stopping)
+    {
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        try { return await host.PipeAnswers(bound.Token).WaitAsync(wait, host.Time, stopping).ConfigureAwait(false); }
+        catch (Exception e) when (e is not OutOfMemoryException && !stopping.IsCancellationRequested) { return false; }
+        finally { bound.Cancel(); }
+    }
+}
