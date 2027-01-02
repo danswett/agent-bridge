@@ -741,9 +741,10 @@ async Task<int> ServeAsync(HostHandover handover)
     inboxDelivery.PersonWrote = headless.Wake;
     // FABLE step 9: a headless turn left open with mail held and nothing running is cancelled after 10 minutes (on unless stated false).
     var stuckTime = hostMeter.Time.For("StuckTurnCancelService");
-    _ = new StuckTurnCancelService(source.ReadSnapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
+    var stuckTurns = new StuckTurnCancelService(source.ReadSnapshot, hostInbox.Owns, (session, now) => headless.Channels.TurnOf(session, now)?.Turn,
         () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.StuckTurnCancelOn: true }, inboxDelivery.Cancel,
-        stuckTime, Log).RunAsync(new ChangeWake(source, stuckTime, StuckTurnCancelService.Poll, StuckTurnCancelService.Bound), stop.Token);
+        stuckTime, Log);
+    _ = stuckTurns.RunAsync(new ChangeWake(source, stuckTime, StuckTurnCancelService.Poll, StuckTurnCancelService.Bound), stop.Token);
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the
@@ -890,6 +891,8 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.RecoverHeadless();
     _ = launcher.RetainResumableAsync(TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), stop.Token);
     launcher.SessionStarted += restore.Launched;
+    // S59: a Chief seat follows its session when this host's own launch record of it follows a resume or a reconnected keeper.
+    ChiefSeat.Track(launcher, identity.Folder);
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
     source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
@@ -922,19 +925,30 @@ async Task<int> ServeAsync(HostHandover handover)
     // Each attempt is a new request: the lane keeps a refusal under its request id and answers a retry of it with the same refusal.
     compactionCap.AlertRoles = () => HostSettings.Load(identity.Folder).Settings.Agents.CompactionCapAlert;
     compactionCap.Seats = role => [.. source.Snapshot().Where(s => s.Status != SessionStatus.Ending && launcher.LaunchRole(s.Id) == role).Select(s => s.Id)];
-    compactionCap.Send = async (to, text) =>
+    var hostSender = new DeliverySender(ChiefWake.Sender);
+    async Task<bool> HostMailAsync(string to, Guid request, string text)
     {
-        var request = Guid.NewGuid();
-        var sender = new DeliverySender("agent-bridge-host");
         if (Owned(to))
         {
-            var taken = await inboxDelivery.ReplyAsync(new ReplyRequest { Id = to, Request = request.ToString(), Text = text, Sender = sender }, null, stop.Token);
+            var taken = await inboxDelivery.ReplyAsync(new ReplyRequest { Id = to, Request = request.ToString(), Text = text, Sender = hostSender }, null, stop.Token);
             return taken.Outcome is AnswerOutcome.Queued or AnswerOutcome.Delivered;
         }
         if (laneComposition is null || source.ProcessOf(to) is not { } process) { return false; }
-        var item = new DeliveryQueueItem(request, to, to, sender, text, identity.Account?.AccountId ?? "", process, DateTimeOffset.UtcNow);
-        return laneComposition.Offer(request, to, sender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
-    };
+        var item = new DeliveryQueueItem(request, to, to, hostSender, text, identity.Account?.AccountId ?? "", process, DateTimeOffset.UtcNow);
+        return laneComposition.Offer(request, to, hostSender, text, () => true, durable: item).State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped);
+    }
+    compactionCap.Send = (to, text) => HostMailAsync(to, Guid.NewGuid(), text);
+    // S59: host mail still waiting for its session to take it (ChiefWake.HostMailPending); null when that cannot be told.
+    bool? HostMailPending(string to, Guid request)
+    {
+        try
+        {
+            return Owned(to) ? ChiefWake.HostMailPending(true, hostInbox.OrCreate() is { } store ? () => store.Outcome(request)?.Receipt : null, () => null)
+                : ChiefWake.HostMailPending(false, null,
+                () => laneComposition?.Status(request, to, hostSender));
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     source.MailboxStuck = laneComposition is null ? null : laneComposition.ReadStuck;
     await using var lanePump = liteDeliver.Pump;
@@ -1091,7 +1105,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Stopping = stop.Token,
         ReadOnly = ServeReadOnly,
         OfferedReadOnly = OfferedReadOnly,
-        Now = composed.UpdateNow(source, identity.Folder),
+        Now = composed.UpdateNow(source, identity.Folder) with { HeadlessBlocker = headless.UpdateBlockerAsync },
     };
     // The content-free journal (#737), one per host, and "Diagnose this machine" (#802,
     // docs/protocol/v1-diagnostics.md): only a device pinned here as a person's reads it, with a
@@ -1241,6 +1255,23 @@ async Task<int> ServeAsync(HostHandover handover)
         LiteAttach = new AgentBridge.Host.Lite.LiteAttachments.Receiver(liteMode, () => attachments),
     };
     loadService.Pausable = service.Pausable;
+    // S59 (owner, Jan 1, 2027): agents.chiefWake, the host's own wake of the seated Chief, from host start.
+    var chiefWake = new ChiefWake(TimeProvider.System, Log)
+    {
+        Minutes = () => HostSettings.Load(identity.Folder).Settings.Agents.ChiefWake,
+        Problem = () => HostSettings.Load(identity.Folder).Settings.Agents.ChiefWakeProblem,
+        Holder = () => ChiefWake.Seated(identity.Folder, HostSettings.Load(identity.Folder) is ({ } wakeSettings, null) ? wakeSettings.Agents.ChiefRole : null, service.SeatLive),
+        Send = HostMailAsync,
+        Pending = HostMailPending,
+    };
+    // #10771: the Chief wakes still queued in a session's inbox are held behind its turn, but never make it stuck.
+    stuckTurns.HostWakesHeld = session =>
+    {
+        // Uncounted (no store, or a read failed) is null: no cancel then.
+        try { return hostInbox.OrCreate() is { } store ? ChiefWake.WakesHeld(store, session) : null; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    };
+    _ = chiefWake.RunAsync(stop.Token);
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
     // agent session, which may not manage it (§6.3 invariant 13).
@@ -1332,8 +1363,11 @@ async Task<int> ServeAsync(HostHandover handover)
             UsageOptions.ClaudeAccountFor(agentHomes.Claude, agentHomes.ClaudeConfigDirExplicit), Path.Combine(agentHomes.Codex, "config.toml")], Log);
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
-    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log.
-    manage.SeatProcess = service.SeatableProcess;
+    // #10503 S2: Make Chief seats a session's launch-recorded incarnation, audited first in the agent audit log; S59: or, for the person's
+    // press only, a live session whose launch record was lost, recorded as it is seated.
+    manage.SeatProcess = service.PersonSeatableProcess;
+    manage.SeatRecord = service.RecordSeat;
+    manage.SeatUnrecorded = service.Unrecorded;
     manage.SeatAudit = row => agentAudit.Append(row);
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));

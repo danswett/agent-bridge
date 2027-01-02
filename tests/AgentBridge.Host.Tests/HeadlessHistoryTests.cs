@@ -181,6 +181,69 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(["r1", "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
     }
 
+    // #10386: a steer (an inbox delivery) the runtime took mid-turn starts activity's next turn, so the page names the keeper's steer turn
+    // as activity's, holding what was said after it: the reply is drawn once, under the steer, not also above it in the turn it went into.
+    [Fact]
+    public void A_steer_taken_mid_turn_is_the_live_turn_and_holds_its_reply()
+    {
+        var folder = Path.Combine(AppContext.BaseDirectory, "transcripts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            JsonElement Chunk(string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text } });
+            var kept = new AgentBridge.Inbox.Keeper.KeeperTranscript(folder, () => now);
+            kept.Begin(TurnKind.User, "own");
+            kept.Apply(Chunk("before"));
+            kept.Steered("sess_1", "From: S59\n\nsteer", UserMessageFrom.Agent);
+            now = now.AddSeconds(2);
+            kept.Apply(Chunk("after"), "sess_1");
+            kept.Flush();
+            var activity = new Activity { Turn = "t2", UserMessage = "From: S59\n\nsteer", ResponseTurn = "t2", ResponseId = "e1", ReplyIds = ["e1"], Response = "after" };
+            var page = SessionService.Live(AgentBridge.Inbox.Keeper.KeeperTranscript.Read(folder, "sess_1", null, 20), activity).Turns!;
+            Assert.Equal([null, "t2"], page.Select(t => t.LiveId));
+            Assert.Equal<string?>(["before"], page[0].Parts.Select(p => p.Text));
+            Assert.Equal([("e1", "after")], page[1].Parts.Select(p => (p.Id, p.Text)));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // A person's message typed while the turn runs is steered in: it is the person's own prompt, never a notification, and the live turn
+    // even when the runtime's record of it adds a line for each attached file, so a client draws it once, as the person's.
+    [Fact]
+    public void A_persons_steer_with_a_file_is_the_persons_live_turn()
+    {
+        var folder = Path.Combine(AppContext.BaseDirectory, "transcripts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var kept = new AgentBridge.Inbox.Keeper.KeeperTranscript(folder, () => DateTimeOffset.UnixEpoch);
+            kept.Begin(TurnKind.User, "own");
+            kept.Steered("sess_1", "what is the state?", null);
+            kept.End("sess_1");
+            kept.Flush();
+            var activity = new Activity { Turn = "t2", UserMessage = "what is the state?\n[Resource link: file:///C:/a/attachments/1-image.png]\r\n" };
+            var steer = SessionService.Live(AgentBridge.Inbox.Keeper.KeeperTranscript.Read(folder, "sess_1", null, 20), activity).Turns![^1];
+            Assert.Equal((TurnKind.User, (UserMessageFrom?)null, "t2"), (steer.Kind, steer.Prompt!.From, steer.LiveId));
+            Assert.Null(SessionService.Live(new HistoryResult { Turns = [steer with { LiveId = null }] }, activity with { UserMessage = "[Resource link: file:///a.png]\nwhat is the state?" }).Turns![0].LiveId);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #10776 review: the host cuts activity's prompt to its limit, which can end it partway through a file's line; only that line goes,
+    // and words that differ before the cut never match.
+    [Theory]
+    [InlineData(2010)]
+    [InlineData(2042)]
+    public void A_prompt_cut_partway_through_a_files_line_is_still_the_kept_one(int length)
+    {
+        var words = new string('a', length);
+        var said = Limits.KeepStart(words + "\n[Resource link: file:///C:/a/attachments/1-image.png]", Limits.UserMessage)!;
+        Assert.DoesNotContain("]", said);
+        var activity = new Activity { Turn = "t", UserMessage = said, UserMessageCut = true };
+        HistoryResult Page(string text) => new() { Turns = [new HistoryTurn { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = text } }] };
+        Assert.Equal("t", SessionService.Live(Page(words), activity).Turns![0].LiveId);
+        Assert.Null(SessionService.Live(Page("b" + words[1..]), activity).Turns![0].LiveId);
+    }
+
     static HistoryTurn Said(string id, string prompt, params string[] replies) => new()
     {
         Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = prompt },

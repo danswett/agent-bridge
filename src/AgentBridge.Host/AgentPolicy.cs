@@ -77,6 +77,9 @@ public sealed record AgentPolicy
     // agents.chiefRole (#6860): the coordinator role, set only by the person, whose sessions are the Chief; null means nobody is.
     // It moves to FleetRoleAccountPolicy.ChiefRole when the account store ships.
     public string? ChiefRole { get; init; }
+    // agents.chiefWake (S59, owner Jan 1, 2027): minutes between the host's wakes of the seated Chief (ChiefWake); 0 is off.
+    public int ChiefWake { get; init; }
+    public string? ChiefWakeProblem { get; init; }
     // agents.compactionCapAlert (#10391): the roles whose sessions on this host are alerted when a session reaches the compaction cap; empty: none.
     public IReadOnlyList<string> CompactionCapAlert { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
@@ -256,6 +259,13 @@ public sealed record AgentPolicy
                 case "chiefRole":
                     if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
                     else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
+                    break;
+                case "chiefWake":
+                    // Its own problem, never a section problem: a bad value turns only the wake off, not agents.* (PR #10771 review).
+                    if (p.Value.ValueKind == JsonValueKind.Null) { break; }
+                    if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out var wake)
+                        && (wake == 0 || wake is >= AgentBridge.Host.ChiefWake.MinMinutes and <= AgentBridge.Host.ChiefWake.MaxMinutes)) { policy = policy with { ChiefWake = wake }; }
+                    else { policy = policy with { ChiefWakeProblem = $"agents.chiefWake is not 0 or a whole number from {AgentBridge.Host.ChiefWake.MinMinutes} to {AgentBridge.Host.ChiefWake.MaxMinutes}; the Chief wake is off" }; }
                     break;
                 case "compactionCapAlert":
                     var alerted = Strings(p.Value, "agents.compactionCapAlert", problems);

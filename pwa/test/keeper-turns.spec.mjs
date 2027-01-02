@@ -72,6 +72,32 @@ test('a turn held by its keeper id before activity named it is drawn once when a
 
 const drawn = async (page, text) => (await view(page, ID).locator('.stream-scroll').innerText()).split(text).length - 1;
 
+// #10386 (reopened): an inbox delivery the runtime takes as a steer while the turn runs starts activity's next turn. The host's page then
+// holds what was said after it in the keeper's steer turn, named as activity's: the reply is drawn once, under the delivery, while the turn
+// runs and once it ends.
+test('a reply to a steer taken mid-turn is drawn once, under it, while it runs and after', async ({ page }) => {
+  const steer = { ...kept(3, 'S59 -> QL: CHIEF CALL', 'Inputs match', 'live-3', ['ev-3']), kind: 'notification' };
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2', ['ev-2'])],
+    { status: 'running', turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' });
+  await expect(view(page, ID)).toContainText('Reply B');
+  await refresh(page);
+  const live = { status: 'running', turnCount: 3, turn: 'live-3', responseTurn: 'live-3', responseId: 'ev-3', userMessage: 'S59 -> QL: CHIEF CALL', response: 'Inputs match' };
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), { ...steer, running: true }]);
+  await say(page, live);
+  await expect(view(page, ID)).toContainText('Inputs match');
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B', 'CHIEF CALL', 'Inputs match');
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), steer]);
+  await say(page, { ...live, status: 'idle' });
+  await refresh(page);
+  await inOrder(page, 'Prompt A', 'Reply A', 'Prompt B', 'Reply B', 'CHIEF CALL', 'Inputs match');
+  await serve(page, [kept(2, 'Prompt B', 'Reply B'), { ...kept(3, 'S59 -> QL: CHIEF CALL', 'Inputs match'), kind: 'notification' }, kept(4, 'Prompt D', [], 'live-4')]);
+  await say(page, { ...live, turnCount: 4, turn: 'live-4', userMessage: 'Prompt D' });
+  await expect(view(page, ID)).toContainText('Prompt D');
+  await refresh(page);
+  await inOrder(page, 'Prompt B', 'Reply B', 'CHIEF CALL', 'Inputs match', 'Prompt D');
+});
+
 // Q35 (#10719): replies are told apart by id, not words.
 test('a reply of the same words as the one the keeper has is a second reply', async ({ page }) => {
   const live = { turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Done' };
@@ -138,4 +164,29 @@ test('once the next turn starts, each reply of the last keeps the name activity 
   const ids = await page.evaluate((ID) => window.agentBridgeDemo.view.history.get('demo', ID).turns
     .find((t) => t.parts.some((p) => p.text === 'Reply B1')).parts.filter((p) => p.kind === 'response').map((p) => p.id), ID);
   expect(ids).toEqual(['ev-1', 'ev-2']);
+});
+
+// A person's message typed while the turn runs is steered in; the runtime's record of it adds a line for the file sent with it. The host
+// serves it as the person's prompt, named as activity's turn: it is drawn once, as the person's, never as a notification, and still
+// once after the next turn starts.
+test("a person's message steered mid-turn is drawn once, as theirs", async ({ page }) => {
+  const words = 'What is the state of the update work?';
+  const steer = (liveId) => ({ id: 'kept-3', at: AT, kind: 'user', prompt: { text: words }, parts: [], partsMore: 0, truncated: false, unreadable: false, ...(liveId ? { liveId } : {}) });
+  await start(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B', 'live-2', ['ev-2'])],
+    { status: 'running', turnCount: 2, turn: 'live-2', responseTurn: 'live-2', responseId: 'ev-2', userMessage: 'Prompt B', response: 'Reply B' });
+  await expect(view(page, ID)).toContainText('Reply B');
+  const live = { status: 'running', turnCount: 3, turn: 'live-3', responseTurn: 'live-2', responseId: 'ev-2', userMessageFrom: null,
+    userMessage: `${words}\n[Resource link: file:///C:/a/attachments/1-image.png]`, response: 'Reply B' };
+  await serve(page, [kept(1, 'Prompt A', 'Reply A'), kept(2, 'Prompt B', 'Reply B'), steer('live-3')]);
+  await say(page, live);
+  await refresh(page);
+  await inOrder(page, 'Prompt B', 'Reply B', words);
+  await expect(view(page, ID).locator('.stream-scroll')).not.toContainText('Notification');
+  await serve(page, [kept(2, 'Prompt B', 'Reply B'), steer(null), kept(4, 'Prompt D', [], 'live-4')]);
+  await say(page, { ...live, turnCount: 4, turn: 'live-4', userMessage: 'Prompt D', userMessageFrom: 'agent' });
+  await expect(view(page, ID)).toContainText('Prompt D');
+  await refresh(page);
+  await inOrder(page, 'Prompt B', 'Reply B', words, 'Prompt D');
+  await expect(view(page, ID).locator('.history-bubble', { hasText: words })).toHaveCount(1);
+  await expect(view(page, ID).locator('.stream-scroll')).not.toContainText('Notification');
 });

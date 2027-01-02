@@ -13,7 +13,8 @@ public sealed partial class FleetStopTests
         internal bool Unavailable;
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
-            Reads++;
+            // Batch rows read concurrently (one Task.Run each): a plain ++ lost one of two reads on CI (#10752).
+            Interlocked.Increment(ref Reads);
             if (Unavailable) { throw new IOException("private fixture text"); }
             return Task.FromResult(new FleetRosterSnapshot("123", Machines));
         }
@@ -55,7 +56,7 @@ public sealed partial class FleetStopTests
         Assert.Equal(0, result.Exit);
         Assert.Equal((1, 1), (roster.Reads, injector.Calls));
         Assert.Empty(result.Error);
-        Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp && row.Outcome == "attempted");
+        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp);
     }
 
     [Fact]

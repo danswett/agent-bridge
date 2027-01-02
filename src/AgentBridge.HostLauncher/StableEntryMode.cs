@@ -73,6 +73,9 @@ public static class StableEntryMode
         }
     }
 
+    // The root entry stays until its child ends, on purpose: the slot lease (launch) keeps the running slot from being
+    // pruned or replaced under it, and a host launcher's Switch is answered here. An app update does not count it as
+    // another app (PackageProcesses.Apps, #10773); Update.exe ends it with the rest of the installation.
     static async Task<int> Start(ProcessStartInfo info)
     {
         using var child = ProcessLaunch.Start(info) ?? throw new InvalidOperationException("Stable entry did not start.");

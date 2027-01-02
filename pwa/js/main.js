@@ -60,6 +60,7 @@ import { UsageView } from './ui/usage-view.js';
 import { conceal, reveal, watchDisclosures, watchPresses } from './ui/motion.js';
 import { cameBack, watchFocusRing } from './ui/focus.js';
 import { whileVisible } from './ui/ticker.js';
+import { OrderRoaming, PULL_EVERY } from './order-roam-wire.js';
 import { RelayBlobs } from './blobs.js';
 import { recentTimings } from './timing.js';
 import { edgeSwipeBack, installedOnApple, markPlatform } from './platform.js';
@@ -1095,6 +1096,30 @@ function begin(account) {
     if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
   }, 30000);
 
+  // Your order roams (#759 S6p): off until switched on here; drawn only while the list is quiet.
+  const roamLine = $('order-roam-line');
+  // A sign-in after a relay-forced sign-out reuses this line: the last account's message goes (#8195 review).
+  roamLine.textContent = '';
+  roamLine.hidden = true;
+  const roaming = new OrderRoaming({
+    order: page.order,
+    account: replyAccount(connection.account),
+    kv: { get: kvGet, put: kvPut, delete: kvDelete },
+    quiet: () => page.view.quiet,
+    redraw: () => page.view.render(),
+    onStatus: (line) => { roamLine.textContent = line; roamLine.hidden = !line; },
+    onEnabled: (on) => { $('order-roam-on').checked = on; },
+  });
+  const roamWhere = () => {
+    const relay = connection.relay;
+    return { records: { get: (kind, id) => relay.recordGet(kind, id), put: (kind, id, v, body) => relay.recordPut(kind, id, v, body) }, identity, account: relay?.account ?? null };
+  };
+  page.view.onQuiet = () => roaming.release();
+  $('order-roam').hidden = !page.order.account;
+  $('order-roam-on').checked = roaming.enabled;
+  $('order-roam-on').onchange = () => { void roaming.setEnabled($('order-roam-on').checked).catch((e) => console.error(e)); };
+  whileVisible(() => { void roaming.tick().catch((e) => console.error(e)); }, PULL_EVERY);
+
   connection.on('presence', () => {
     const now = connection.known ? offlineNow() : null;
     for (const id of vanished(lastKnown, now, connection.presence.map((d) => d.id))) { dropMachine(id); }
@@ -1112,7 +1137,10 @@ function begin(account) {
     feedbackDiagnostics.recordLog(code);
     console.log(line);
   });
+  // Set by the sign-out below: a reconnect while roaming finishes must not redraw or roam again.
+  let signingOut = false;
   connection.on('state', ({ state, detail }) => {
+    if (signingOut) { return; }
     feedbackDiagnostics.recordEvent(`connection.${state}`);
     drawFeedbackAvailability();
     if (state === 'replaced') { $('replaced-text').textContent = detail; }
@@ -1120,10 +1148,10 @@ function begin(account) {
     switch (state) {
       // News, as reconnecting is: the strip shows on a phone, in plain words.
   case 'connecting': return setPill('Connecting…', 'busy');
-      case 'connected': page.refresh(); return setPill('Connected', 'ok');
+      case 'connected': page.refresh(); void roaming.connected(roamWhere()).catch((e) => console.error(e)); return setPill('Connected', 'ok');
       // A shown link still waiting to focus an answer is given up when the relay drops: the
       // machine's list will be another by the time it is back.
-      case 'reconnecting': if (linked?.shown) { setLinked(null); } page.refresh(); return setPill('Reconnecting…', 'warn');
+      case 'reconnecting': roaming.disconnected(); if (linked?.shown) { setLinked(null); } page.refresh(); return setPill('Reconnecting…', 'warn');
       case 'replaced': if (linked?.shown) { setLinked(null); } return setPill('Paused', 'warn');
       // Out of sight (connection.js): nobody reads the pill, and coming back connects at once.
       case 'resting': return undefined;
@@ -1138,6 +1166,7 @@ function begin(account) {
     // The account's sessions and remembered machine go with it; a reconnect within the
     // same sign-in keeps them, but a new sign-in may be a different account.
     setLinked(null);
+    void roaming.signedOut().catch((e) => console.error(e));
     hosts.forget();
     fleet.clear();
     forgets.clear();
@@ -1167,18 +1196,29 @@ function begin(account) {
   });
 
   $('signout').onclick = async () => {
-    await sentImages.clear();
-    connection.stop();
+    // A repeat click would find roaming already signed out and close the relay under the first.
+    if ($('signout').disabled) { return; }
+    $('signout').disabled = true;
+    // Nothing more reaches a machine or shows the account from here, before anything is awaited
+    // (#8195 review): the relay stays up only for roaming's own requests below.
+    signingOut = true;
     earlyLink = null;
     followLink = null;
     setLinked(null);
-    hosts.forget();
+    hosts.close();
     fleet.clear();
+    seatReader.stop();
     page.clear();
+    shell.setSignedIn(false);
+    for (const id of ['sessions', 'account', 'notify']) { $(id).hidden = true; }
     reading.stop();
     $('feedback').hidden = true;
     if (feedbackDialog.open) { feedbackDialog.close(); }
-    await accountStore.clear();
+    // Roaming fences itself at once but waits for a first create already sent, which needs the
+    // relay to answer (each request gives up in 30s): its key goes only once its own wrap is out.
+    // The sign-in is cleared meanwhile, so a reload during that wait stays signed out.
+    const roamed = roaming.signedOut().catch((e) => console.error(e)).then(() => connection.stop());
+    await Promise.all([accountStore.clear(), sentImages.clear(), roamed]);
     // Not for long: signing out must not wait on a service worker that isn't running.
     await Promise.race([Promise.all([notices.forget().catch(() => {}), dropKeptUsage()]), new Promise((r) => { setTimeout(r, 2000); })]);
     location.replace(location.pathname);

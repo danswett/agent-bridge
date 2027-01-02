@@ -19,7 +19,7 @@ namespace AgentBridge.Host;
 // push.* ops, which register a device for notifications, go to the
 // PushNotifier, usage.* to the UsageService, and launch.options and session.launch to the
 // launcher (docs/protocol/v1-launch.md).
-public sealed class SessionService
+public sealed partial class SessionService
 {
     readonly ISessionSource source;
     readonly MachineInfo machine;
@@ -194,7 +194,30 @@ public sealed class SessionService
     {
         if (launcher is not { } l) { return false; }
         var incarnation = Incarnation(caller);
-        return incarnation.Is(pid, started.UtcTicks) && Seatable(l, caller.Session, incarnation);
+        // S59: a seat on the incarnation this host's own resume of the session replaced holds as the one its launch record now follows,
+        // also when a failed seat write or a stop left the seat behind (SuccessorOf).
+        return (incarnation.Is(pid, started.UtcTicks) || Followed(l, caller.Session, incarnation).Any(p => p.Is(pid, started.UtcTicks))
+                || l.SuccessorOf(caller.Session, new(pid, started)) is { } next && incarnation.Is(next.Id, next.StartedAt?.UtcTicks))
+            && Seatable(l, caller.Session, incarnation);
+    }
+    // S59 chiefWake: the seated session is live here as the incarnation it was seated (or the one this host's launch record follows it
+    // to), and could hold the seat by HoldsSeat's rule; the host's own check, with no credential.
+    internal bool SeatLive(string session, int pid, DateTimeOffset started)
+    {
+        try
+        {
+            if (launcher is not { } l || source.Get(session) is not { Status: not SessionStatus.Ending }
+                || source.ProcessOf(session) is not { Id: > 0, StartedAt: not null } live) { return false; }
+            return (live.Is(pid, started.UtcTicks) || Followed(l, session, live).Any(p => p.Is(pid, started.UtcTicks))
+                    || l.SuccessorOf(session, new(pid, started)) is { } next && live.Is(next.Id, next.StartedAt?.UtcTicks))
+                && Seatable(l, session, live);
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+    static IReadOnlyList<SessionProcess> Followed(ISessionLauncher l, string session, SessionProcess process)
+    {
+        try { return l.Follow(session, process); }
+        catch (InvalidOperationException) { return []; }
     }
     static bool Seatable(ISessionLauncher l, string session, SessionProcess incarnation)
     {
@@ -207,8 +230,37 @@ public sealed class SessionService
     // HoldsSeat's own rule (r5081523497), so no press evicts the holder for a session that could not be the Chief; else none.
     internal SessionProcess? SeatableProcess(string session)
     {
-        try { return launcher is { } l && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process && Seatable(l, session, process) ? process : null; }
+        try
+        {
+            if (launcher is not { } l || source.ProcessOf(session) is not { Id: > 0, StartedAt: not null } process) { return null; }
+            Followed(l, session, process);
+            return Seatable(l, session, process) ? process : null;
+        }
         catch (InvalidOperationException) { return null; }
+    }
+    // S59 (owner, Dec 31, 2026 22:05 PT: the person pressing Make Chief is the authority): a person's press also seats a live session whose
+    // launch records here do not name its current process (lost, pruned or stale), in a workspace approved here, when no record of it says
+    // one-shot or a non-lead role; RecordSeat then records that incarnation. Never an agent's handoff, which keeps SeatableProcess.
+    internal SessionProcess? PersonSeatableProcess(string session)
+    {
+        if (SeatableProcess(session) is { } launched) { return launched; }
+        try
+        {
+            return launcher is { } l && source.Get(session) is { } live && source.ProcessOf(session) is { Id: > 0, StartedAt: not null } process
+                && !l.LaunchedSession(session, process) && l.PersonSeatable(session, live.Cwd) ? process : null;
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return null; }
+    }
+    internal bool RecordSeat(string session, SessionProcess process)
+    {
+        try { return launcher is { } l && (l.LaunchedSession(session, process) || l.RecordSeated(session, process)); }
+        catch (InvalidOperationException) { return false; }
+    }
+    // No launch record here names this process, so a seat on it would not hold until RecordSeat restores one.
+    internal bool Unrecorded(string session, SessionProcess process)
+    {
+        try { return launcher is { } l && !l.LaunchedSession(session, process); }
+        catch (InvalidOperationException) { return false; }
     }
     // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
     internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
@@ -222,6 +274,9 @@ public sealed class SessionService
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
+    // #10751: the processes launches here bound the session to, running or not; none with no launcher, null when unreadable.
+    internal IReadOnlyList<SessionProcess>? Recorded(string session) => launcher is null ? [] : launcher.RecordedProcesses(session);
+    internal bool WhileRecorded(string session, Func<IReadOnlyList<SessionProcess>?, bool> act) => launcher is null ? act([]) : launcher.WhileRecorded(session, act);
     internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null,
         Func<Func<string?>, CancellationToken, Task<SlotProof>>? slotProof = null)
     {
@@ -620,7 +675,13 @@ public sealed class SessionService
         static string Plain(string text) => text.ReplaceLineEndings("\n").Trim();
         if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
         var (kept, now) = (Plain(prompt.Text), Plain(said));
-        var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
+        // Copilot's record of a prompt adds a line for each file sent with it, which the keeper's words never hold. One the host cut partway
+        // through such a line (the last, unclosed) drops that line too; what is left must still be the keeper's words exactly.
+        var lines = now;
+        if (activity.UserMessageCut && now.LastIndexOf('\n') is var at and >= 0 && now[(at + 1)..] is { Length: > 0 } tail && !tail.Contains(']')
+            && (tail.StartsWith(FileLine, StringComparison.Ordinal) || FileLine.StartsWith(tail, StringComparison.Ordinal))) { lines = now[..at]; }
+        var bare = Plain(FileLines().Replace(lines, ""));
+        var same = kept == now || kept == bare || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
             || (activity.UserMessageCut && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
         if (!(kept.Length > 0 && same)) { return turns; }
         var named = turns[^1] with { LiveId = live };
@@ -637,6 +698,9 @@ public sealed class SessionService
         }
         return [.. turns.Take(turns.Count - 1), named];
     }
+
+    const string FileLine = "[Resource link: ";
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?:\n\[Resource link: [^\]\n]+\])+$")] private static partial System.Text.RegularExpressions.Regex FileLines();
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
     {

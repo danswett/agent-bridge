@@ -374,6 +374,28 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
+    // Under _pass, so a pass that read the row before cannot commit it again after. #10752 review: a fresh discovery pass runs first, so a
+    // console resume since the caller's check binds its new process now (and refuses), and commit decides from the launch records while
+    // they cannot change, running the removal it is given only if they still prove the session gone.
+    public async Task<bool> ForgetGoneAsync(string id, SessionProcess? gone, Func<Action, bool> commit)
+    {
+        await _pass.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            try { Pass(discover: true); }
+            catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+            lock (_gate)
+            {
+                // A pass that held or failed leaves discovery incomplete; only whole discovery proves a row gone.
+                if (_held is not null || !_stopSafetyReady) { return false; }
+                if (_entries.TryGetValue(id, out var e) && e.Tracker.Discovered is var d
+                    && (d.ProcessId != gone?.Id || d.ProcessStartedAt != gone?.StartedAt)) { return false; }
+            }
+            return commit(() => Remove(id));
+        }
+        finally { _pass.Release(); }
+    }
+
     public string? OtherHolder(string id, ISet<SessionProcess> console) =>
         CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
 

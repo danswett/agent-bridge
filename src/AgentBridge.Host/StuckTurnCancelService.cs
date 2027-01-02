@@ -32,6 +32,11 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<(Session Session
         public bool Done { get; set; }
     }
 
+    // S59 (#10771): how many of a session's held prompts are the host's own Chief wake; a turn held only by those is never stuck (the wake
+    // would otherwise make a quiet open turn of the Chief's own cancellable). Ordinary mail still counts.
+    // Null when they cannot be counted: then nothing is cancelled and the session's quiet is observed again from the next count.
+    internal Func<string, int?>? HostWakesHeld { get; set; }
+
     readonly Dictionary<string, Watch> watched = new(StringComparer.OrdinalIgnoreCase);
     bool offSaid;
 
@@ -65,6 +70,8 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<(Session Session
         foreach (var (session, read) in sessions())
         {
             if (!owns(session.Id) || turnOf(session.Id, now) is not { Held: > 0, Epoch: { } epoch } turn) { continue; }
+            if ((HostWakesHeld is null ? 0 : HostWakesHeld(session.Id)) is not { } wakes) { watched.Remove(session.Id); continue; }
+            if (turn.Held <= wakes) { continue; }
             seen.Add(session.Id);
             if (!watched.TryGetValue(session.Id, out var watch) || watch.Turn != turn.Turn || watch.Epoch != epoch) { watched[session.Id] = watch = new(turn.Turn, epoch, at); }
             if (watch.Done) { continue; }

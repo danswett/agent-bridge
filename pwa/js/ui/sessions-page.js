@@ -208,7 +208,7 @@ export class SessionsPage {
     // holds even if one is pressed anyway. What was sent before stays to be resent: the machine
     // checks it against the live question or session.
     const accepts = (hostId) => !!hosts.route(hostId);
-    const replyScope = replyAccount(accountStore.load(storage));
+    const replyScope = replyAccount(connection?.account ?? accountStore.load(storage));
     this.answers = new AnswerService({ current, accepts, ...timing, marks: 'answer' });
     if (replyScope) { keepAnswers(this.answers, { storage, account: replyScope }); }
     this.turns = new TurnClock();
@@ -249,7 +249,7 @@ export class SessionsPage {
       titles: () => hosts.sessions.list().map((e) => e.session.title).filter(Boolean),
     });
     this.launchOptions.watch((hostId) => this.launchPanel.cacheChanged(hostId));
-    this.order = new SessionOrder({ storage });
+    this.order = new SessionOrder({ storage, account: replyScope });
     const media = (q) => globalThis.matchMedia?.(q) ?? { matches: false, addEventListener() {} };
     this.wide = media(WIDE);
     this.phone = globalThis.matchMedia ? phoneMedia(globalThis, PHONE) : media(PHONE);
@@ -875,6 +875,9 @@ export class SessionsPage {
 
   // Everything tied to the signed-in account goes with it.
   clear() {
+    // Click sign-out keeps the relay up while roaming finishes (#8195 review): presence, registry,
+    // timers and load feeds must not draw the account's machines back.
+    this.retired = true;
     this.needsToggle?.remove();
     this.needsEmpty?.remove();
     this.notice?.remove();
@@ -1241,6 +1244,7 @@ export class SessionsPage {
   }
 
   drawMachines() {
+    if (this.retired) { return; }
     const { hosts, connection, $ } = this;
     const presence = connection.presence;
     // A card's Running rows and Health come from the roster only (#7658): no session store or load feed.

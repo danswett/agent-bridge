@@ -548,7 +548,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     public static readonly TimeSpan ClientFindReplyTimeout = TimeSpan.FromMilliseconds(MaxFindWaitMs + 10_000);
     static readonly TimeSpan FindWaitPoll = TimeSpan.FromSeconds(2);
 
-    // Notification only: the required audit append succeeds before this hook or any roster read.
+    // Notification only: called once a read is authorized, before any roster read.
     public Action<string>? AuditFleetList { get; set; }
     // Counts every fleet.list and fleet.find call with its outcome and latency (owner, Dec 15).
     internal RosterStats? Stats { get; set; }
@@ -566,10 +566,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var ok = false;
         try
         {
-            // The audit append is the only disk write a listing makes.
+            // #10743 (owner, Dec 31, 2026): a roster read is not audited, so a listing writes nothing to disk.
             Reader caller;
-            try { caller = Authorize(channel, Op, auditLog ?? audit, person); }
-            finally { laps.Lap("audit"); }
+            try { caller = Authorize(channel, Op, person); }
+            finally { laps.Lap("authorize"); }
             // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
             // person typed, so they come only when asked for (design §5.8).
             var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";
@@ -646,15 +646,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var clock = time ?? TimeProvider.System;
         var started = clock.GetTimestamp();
         var counted = new System.Runtime.CompilerServices.StrongBox<string>("refused");
-        try { return await FindCoreAsync(channel, data, counted, ct, auditLog, person); }
+        try { return await FindCoreAsync(channel, data, counted, ct, person); }
         catch (OperationCanceledException) when (counted.Value == "refused") { counted.Value = "cancelled"; throw; }
         finally { Stats?.FleetFind(counted.Value ?? "refused", clock.GetElapsedTime(started)); }
     }
 
-    async Task<object?> FindCoreAsync(IProtocolChannel channel, JsonElement data, System.Runtime.CompilerServices.StrongBox<string> counted, CancellationToken ct, AgentAuditLog? auditLog,
+    async Task<object?> FindCoreAsync(IProtocolChannel channel, JsonElement data, System.Runtime.CompilerServices.StrongBox<string> counted, CancellationToken ct,
         bool person)
     {
-        var caller = Authorize(channel, FindOp, auditLog ?? audit, person);        var discovery = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("displayRole", out _) ? ReadDiscovery(data) : null;
+        var caller = Authorize(channel, FindOp, person);        var discovery = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("displayRole", out _) ? ReadDiscovery(data) : null;
         var sessionId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sessionId", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         // A role is checked here with the other selectors; its seat is read only once every other input has passed.
         var role = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("role", out var named) ? RoleSelector(data, named) : null;
@@ -1131,17 +1131,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // Verified or not, a reader may only refuse on it, never allow (docs/design/session-role.md).
     static string? RoleTrust(FleetMachine machine, string? role) => role is null ? null : machine.Verified ? "verified" : "untrusted";
 
-    Reader Authorize(IProtocolChannel channel, string op, AgentAuditLog? auditLog, bool person = false)
+    // Read-only roster lookups are not audited (#10743, owner decision Dec 31, 2026, 13:15 PT): one row per list and per find,
+    // with every send finding its target first, made the audit lock the host's bottleneck. Acting operations stay audited.
+    Reader Authorize(IProtocolChannel channel, string op, bool person = false)
     {
         if (person)
         {
             if (!PlatformSupported) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
-            // Audited as every agent read is: the attempt is written before any roster read, or the read is refused.
-            var entry = new AgentAuditEntry("local", Guid.NewGuid().ToString("D"), PersonPrincipal, [], op, "fleet", "attempted");
-            bool written;
-            try { written = (auditLog ?? audit)?.Append(entry) == true; }
-            catch (Exception) { written = false; }
-            if (!written) { throw new InvalidOperationException($"refused: {op} could not be audited"); }
             if (RoutingRoster is null) { throw new InvalidOperationException($"refused: {op} has no session registry on this host"); }
             return new(null, PersonPrincipal, PersonPrincipal);
         }
@@ -1155,7 +1151,6 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         {
             throw new InvalidOperationException($"refused: this agent's credential has scope '{caller.Scope}'; {op} needs at least '{AgentProtocol.ScopeRead}'");
         }
-        LocalApi.AuditAgentAction(credentials, caller, op, "fleet", "attempted", auditLog);
         if (RoutingRoster is null) { throw new InvalidOperationException($"refused: {op} has no session registry on this host"); }
         return new(caller, credentials.PrincipalOf(caller), caller.Id);
     }

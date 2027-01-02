@@ -63,6 +63,10 @@ public interface ISessionLauncher
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool RecoveryHeld(string session, SessionProcess? process) => false;
     bool WasFleetLaunched(string session) => false;
+    // #10751: the processes launches here bound this session to, running or not; none when none did, null when that cannot be read.
+    IReadOnlyList<SessionProcess>? RecordedProcesses(string session) => [];
+    // The same, with act run while no launch or resume of the session can be prepared or bound.
+    bool WhileRecorded(string session, Func<IReadOnlyList<SessionProcess>?, bool> act) => act(RecordedProcesses(session));
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
     // The role the records of this one incarnation carry; a launcher without per-incarnation records answers LaunchRole.
@@ -102,6 +106,17 @@ public interface ISessionLauncher
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
+    // S59: this host's launch records of the session follow its live process when that launch's keeper proves it (LaunchProvenance.Follow);
+    // the processes they named before, none when nothing moved.
+    IReadOnlyList<SessionProcess> Follow(string session, SessionProcess process) => [];
+    // S59: a person's Make Chief press records a live session's incarnation no launch record here names (LaunchProvenance.RecordSeated).
+    bool RecordSeated(string session, SessionProcess process) => false;
+    // S59: whether no record of the session says one-shot or a non-lead role, and its folder is in a workspace approved here.
+    bool PersonSeatable(string session, string? folder) => false;
+    // S59: a session's launch records followed it from one process to another (Follow).
+    event Action<string, SessionProcess, SessionProcess>? SessionRebound { add { } remove { } }
+    // S59: the process a launch record of the session was followed to from this earlier one (LaunchProvenance.SuccessorOf).
+    SessionProcess? SuccessorOf(string session, SessionProcess was) => null;
     // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
     bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
@@ -554,6 +569,38 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     public bool LaunchedSession(string session, SessionProcess? process) => provenance.Contains(session, process);
+
+    public event Action<string, SessionProcess, SessionProcess>? SessionRebound;
+
+    public IReadOnlyList<SessionProcess> Follow(string session, SessionProcess process)
+    {
+        if (options.Headless is not { } headless) { return []; }
+        var moved = provenance.Follow(session, process, key => headless.Owns(key, process));
+        foreach (var was in moved.Distinct())
+        {
+            log($"launch: session {Short(session)}'s launch record follows it from pid {was.Id} to pid {process.Id}");
+            try { SessionRebound?.Invoke(session, was, process); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: following session {Short(session)} stopped: {e.GetType().Name}"); }
+        }
+        return moved;
+    }
+
+    public bool RecordSeated(string session, SessionProcess process)
+    {
+        Guid? keeper;
+        try { keeper = options.Headless?.KeeperOf(session, process); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // r5115226177: recorded under a random key, its next resume could not follow it; the press is refused to be tried again.
+            log($"launch: the keeper of session {Short(session)} could not be read ({e.GetType().Name}); its record is not made");
+            return false;
+        }
+        return provenance.RecordSeated(session, process, keeper);
+    }
+
+    public SessionProcess? SuccessorOf(string session, SessionProcess was) => provenance.SuccessorOf(session, was);
+
+    public bool PersonSeatable(string session, string? folder) => folder is not null && provenance.SeatableHistory(session) && Approved(folder) is not null;
 
     public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
     {
@@ -1639,6 +1686,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool RecoveryHeld(string session, SessionProcess? process) => provenance.RecoveryHeld(session, process);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
+    public IReadOnlyList<SessionProcess>? RecordedProcesses(string session) => provenance.Recorded(session);
+    public bool WhileRecorded(string session, Func<IReadOnlyList<SessionProcess>?, bool> act) => provenance.WhileRecorded(session, act);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
     public string? LaunchRoleOf(string session, SessionProcess process) => provenance.RoleOf(session, process);
@@ -2390,6 +2439,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 try { await source.RefreshAsync(); } catch (Exception e) when (e is not OutOfMemoryException) { }
                 if (source.Get(s.Session) is not null && source.ProcessOf(s.Session) is { StartedAt: not null } process && headless.Owns(s.Key, process))
                 {
+                    // S59: its launch record follows the new runtime, so the session stays this host's launch (and a Chief seat follows it).
+                    try { Follow(s.Session, process); }
+                    catch (Exception e) when (e is InvalidOperationException) { log($"launch {Short(s.Key)}: its launch record could not follow the resumed session ({e.Message})"); }
                     SessionResumed?.Invoke(s.Session, new LaunchedWith { Agent = "copilot", Resume = s.Session, Cwd = s.Directory, Model = s.Model,
                         Permissions = s.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask });
                     log($"launch {Short(s.Key)}: resumed session {Short(s.Session)} registered (pid {process.Id})");

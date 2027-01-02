@@ -779,18 +779,19 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     [Fact]
-    public async Task A_failed_audit_still_logs_its_duration_and_preserves_the_refusal()
+    public async Task A_roster_read_writes_no_audit_row_and_needs_no_writable_audit()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var said = new List<string>();
-        var op = new FleetList(store, roster, new SteppingTime(Started, TimeSpan.FromMilliseconds(300)),
-            new AgentAuditLog(root, log: said.Add, maxBytes: 0)) { AuditFleetList = audited.Add };
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")));
-        Assert.StartsWith("refused: auditUnwritable:", error.Message);
-        Assert.Empty(audited);
-        Assert.Empty(roster.SeenFresh);
-        Assert.Equal("fleet.list slow: total=600ms audit=300ms mode=list failed held=0",
-            Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal)));
+        roster.Machines = Frames("build-box");
+        var op = new FleetList(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root, maxBytes: 0))
+        { AuditFleetList = audited.Add, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
+        var chan = Hello(AgentProtocol.ScopeRead);
+        Assert.NotNull(await op.HandleAsync(chan, Body("{}")));
+        try { await op.FindAsync(chan, Body("""{"sessionId":"agent_bridge_0123456789abcdef"}""")); }
+        catch (InvalidOperationException e) { Assert.DoesNotContain("audit", e.Message, StringComparison.OrdinalIgnoreCase); }
+        Assert.Equal(2, audited.Count);
+        var folder = Path.Combine(root, AgentAuditLog.FolderName);
+        Assert.Empty(Directory.Exists(folder) ? Directory.GetFiles(folder, "*.jsonl", SearchOption.AllDirectories) : []);
     }
 
     [Fact]
@@ -804,7 +805,7 @@ public sealed partial class FleetListTests : IDisposable
         await op.HandleAsync(chan, Body("""{"include":"content"}"""));
         await op.HandleAsync(chan, Body("""{"page":{}}"""));
         var line = Assert.Single(said, l => l.StartsWith("fleet.list slow:", StringComparison.Ordinal));
-        Assert.Matches(@"^fleet\.list slow: total=\d+ms audit=100ms read=100ms project=100ms complete=100ms mode=list ok held=0$", line);
+        Assert.Matches(@"^fleet\.list slow: total=\d+ms authorize=100ms read=100ms project=100ms complete=100ms mode=list ok held=0$", line);
         foreach (var secret in new[] { "build-box", "my project", "sess-1", "launch-1", "machine1" }) { Assert.DoesNotContain(secret, line); }
     }
 

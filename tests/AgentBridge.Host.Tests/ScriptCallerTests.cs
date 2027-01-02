@@ -51,7 +51,7 @@ public sealed class ScriptCallerTests : IDisposable
     }
 
     [Fact]
-    public async Task Every_script_hello_and_operation_writes_exactly_one_private_audit_record()
+    public async Task Every_script_hello_and_acting_operation_writes_exactly_one_private_audit_record()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = Store();
@@ -78,7 +78,8 @@ public sealed class ScriptCallerTests : IDisposable
         Assert.Equal(3, Lines(root).Length);
 
         await handle(accepted, FleetList.Op, Empty);
-        Assert.Equal(4, Lines(root).Length);
+        // A roster read is not audited (#10743).
+        Assert.Equal(3, Lines(root).Length);
         Assert.All(Lines(root), row =>
         {
             Assert.Equal("script:machine1/dispatcher", row.GetProperty("principal").GetString());
@@ -114,7 +115,6 @@ public sealed class ScriptCallerTests : IDisposable
     }
 
     [Theory]
-    [InlineData("fleet.find")]
     [InlineData("agent.send")]
     [InlineData("host.restart")]
     [InlineData("private operation text")]
@@ -255,7 +255,6 @@ public sealed class ScriptCallerTests : IDisposable
         var audit = new AgentAuditLog(root);
         var op = new FleetList(store, roster, audit: audit);
         Assert.Equal(2, Store().Count);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => new FleetList(store, roster).HandleAsync(channel, Empty));
         await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(channel, Empty));
         roster.Fail = true;
         await Assert.ThrowsAsync<IOException>(() => op.HandleAsync(channel, Empty));
@@ -277,8 +276,6 @@ public sealed class ScriptCallerTests : IDisposable
             () => handler(oldChannel, "session.launch", Empty))).Message);
         Assert.Null(Store().Check(old.Token, Outside).Accepted);
         Assert.NotNull(Store().Check(newer.Token, Outside).Accepted);
-        Assert.Contains("script:machine1/dispatcher", string.Join("\n",
-            Directory.GetFiles(Path.Combine(root, AgentAuditLog.FolderName), "agents-*.jsonl").Select(File.ReadAllText)));
     }
 
     [Fact]

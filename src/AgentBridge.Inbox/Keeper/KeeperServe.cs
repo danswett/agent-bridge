@@ -41,7 +41,7 @@ public static class KeeperServe
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
         Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null,
-        Func<CancellationToken, Task<bool>>? endIfBetween = null, Task? closed = null)
+        Func<CancellationToken, Task<bool>>? endIfBetween = null, Task? closed = null, Func<string, CancellationToken, Task<bool>>? probeBetween = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -51,7 +51,7 @@ public static class KeeperServe
         var passes = new HashSet<Task>();
         // #8600: never completes when the caller has no transport to watch.
         var transportClosed = closed ?? new TaskCompletionSource().Task;
-        var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), endIfBetween, stop.Token);
+        var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), endIfBetween, stop.Token, probeBetween);
         KeeperDrainHandle? drain = null;
         var runtimeEnded = false;
         async Task EndRuntime() { if (!runtimeEnded) { runtimeEnded = true; await endRuntime(); } }
@@ -230,7 +230,10 @@ public static class KeeperServe
     }
     // True when the host asked the keeper to end, or to end between turns (#9148) and endIfBetween found none open (it answers the host
     // either way); false never (a closed connection leaves the keeper running until cancelled). Without endIfBetween that request is ignored.
-    static async Task<bool> Listen(ChannelReader<string> events, Action wake, Func<CancellationToken, Task<bool>>? endIfBetween, CancellationToken ct)
+    // #10759: the host's probe (keeper.between-turns, with its probe id: ProbeEvent) is answered by probeBetween with that id and never ends
+    // the keeper; without it, or without an id, it is ignored.
+    static async Task<bool> Listen(ChannelReader<string> events, Action wake, Func<CancellationToken, Task<bool>>? endIfBetween, CancellationToken ct,
+        Func<string, CancellationToken, Task<bool>>? probeBetween = null)
     {
         try
         {
@@ -239,6 +242,7 @@ public static class KeeperServe
                 if (name == End) { return true; }
                 if (name == Wake) { wake(); }
                 if (name == EndIfBetween && endIfBetween is not null && await Asked(endIfBetween, ct)) { return true; }
+                if (ProbeOf(name) is { } probe && probeBetween is not null) { await Asked(c => probeBetween(probe, c), ct); }
             }
         }
         // A connection that failed is a lost wake, never an end: the keeper keeps draining on its timer.
@@ -246,6 +250,10 @@ public static class KeeperServe
         await Task.Delay(Timeout.Infinite, ct);
         return false;
     }
+
+    // #10759 review: the host's probe as the keeper's link passes it on (the event's name and its probe id), and the id back from it.
+    public static string ProbeEvent(string probe) => $"{KeeperEndIfBetween.Probe} {probe}";
+    static string? ProbeOf(string name) => name.StartsWith(KeeperEndIfBetween.Probe + " ", StringComparison.Ordinal) ? name[(KeeperEndIfBetween.Probe.Length + 1)..] : null;
 
     // A decision that failed ended nothing: the keeper keeps listening, so the host's keeper.end is still heard.
     static async Task<bool> Asked(Func<CancellationToken, Task<bool>> endIfBetween, CancellationToken ct)
