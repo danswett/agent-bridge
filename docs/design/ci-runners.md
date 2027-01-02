@@ -303,6 +303,25 @@ waits for the next push or the daily run to be tested; and fewer commits get a r
 range (`revert-culprit` is unchanged; whether it names the right commit when one run covers several was not checked for this change, as with coalescing). One lane is deliberately not offered: one shared group
 made each merge wait for the whole previous run (owner P0, Dec 12). Unset, empty or any other value is the kill switch.
 
+**Lane yield (`AB_CI_LANE_YIELD`, Dec 18).** A lane's running run whose jobs wait in the hosted queue holds the lane
+while a newer run on a later commit waits behind it: twice on Dec 18 (run 50432696265 held main-b about 30 minutes for
+hosted Ubuntu pickups and was cancelled by hand). `coalesce` can't free it: it is hosted too, and it leaves a run alone
+once a product shard has started. `main-lane-yield.yml` runs main's `main-lane-yield` command every 10 minutes on a
+hosted `ubuntu-latest` runner. It holds `actions: write`, and labels are not access controls, so it stays off the
+reused `ab-ci-main` pool like `coalesce`'s write token. The cost: it waits in the same hosted queue it works around,
+so in a hosted backlog a tick may start late or be replaced by the next one, and the lane stays held until one runs. It cancels a
+lane's running first-attempt run only when the lane's newest waiting run is on a commit ahead of it (so that run's diff
+covers its change), one of its jobs has waited at least 10 minutes for a non-self-hosted runner, none of its release
+jobs (`publish-gate`, `sign`, `publish`, `attest`) is listed unskipped (a hosted job that gates nothing, such as
+`relay-image-sarif`, can wait while the run publishes, and release dispatch needs the commit's run green), it hasn't
+finished or been re-run, main's run list hasn't gained or re-run a run since the tick read it, the waiting run still
+waits on its commit unre-run, and no run on a child of its commit in the compare to the waiting run, whatever its id,
+relied on it (a run relies only on its first parent's run; a missing, unfinished or unreadable `plan-base` record
+counts as relying, as does a child commit other than the waiting run's with no run among the newest 100 listed, and a
+compare listing fewer commits than it counts fails the read). Any failed read cancels nothing. Residual: with
+`AB_CI_MAIN_PUSH_LINUX_SHARDS` unset main's Ubuntu shards are hosted, which is what jams
+lanes in the first place. Off unless the variable is `true`; anything else is the kill switch.
+
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
 when every page reports the same `total_count` and the runners read add up to it. A failed,

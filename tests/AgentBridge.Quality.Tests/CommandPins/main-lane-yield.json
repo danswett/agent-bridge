@@ -1,0 +1,6 @@
+{"Order":100,"Args":["--repository","not a repo"],"Code":1,"Text":"Give --repository OWNER/REPO","Usage":[
+  "  main-lane-yield [--repository OWNER/REPO] [--dry-run]",
+  "      Cancel a main-push ci.yml run that holds its lane (AB_CI_MAIN_LANES) while a",
+  "      job waits for a hosted runner, when a newer run of that lane, on a later",
+  "      commit, waits behind it and no other run relied on it. --dry-run only lists."
+]}

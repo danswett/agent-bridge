@@ -1971,13 +1971,14 @@ public partial class MergeRuleTests
     //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
     //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
+    //   Main lane yield (schedule every 10 min, main only: cancels a superseded main CI run holding a lane, judges no pull request).
     //   CI cluster (schedule every 30 min, workflow_run of CI, dispatch: a workflow_run run sits on the default branch's tip
     //   whichever branch CI ran; it only reads and writes its summary, judges no pull request; quality/README.md §5).
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
         "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "CI cluster", "Codex clear lab", "Flake hunt",
         "Lab nightly (held)", "Lab release verification (held)",
-        "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
+        "FULL app preparation", "Main lane yield", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
     static YamlMappingNode LoadWorkflow(string file)
