@@ -639,6 +639,7 @@ internal sealed class SessionTracker
                 UserMessageLabel = _state.UserMessage is null ? null : Limits.KeepStart(_state.UserMessageLabel, Limits.UserMessageLabel),
                 Turn = _state.TurnId,
                 ReplyIds = _state.ReplyIds,
+                ReplyEnds = _state.ReplyEnds,
                 ResponseTurn = (ownResponse ?? (source?.Response is null ? response : null)) is null ? null : _state.ResponseTurn,
                 ResponseId = (ownResponse ?? (source?.Response is null ? response : null)) is null ? null : _state.ResponseId,
                 ResponseRef = (ownResponse ?? (source?.Response is null ? response : null)) is null ? null : _state.ResponseRef,

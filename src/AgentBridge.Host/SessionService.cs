@@ -689,14 +689,25 @@ public sealed partial class SessionService
         // reply once, and the latest with activity's whole words, which the keeper may have only begun. Not when the keeper dropped any.
         // Replies the keeper joins into one have one unnamed place (SessionState.Replied): that one keeps the keeper's name (Q35, #10719).
         if (activity.ReplyIds is { } ids && activity.ResponseTurn == live && named.PartsMore is null or 0
-            && named.Parts.Count(p => p.Kind == HistoryPartKind.Response) <= ids.Count)
+            && Places(named.Parts.Where(p => p.Kind == HistoryPartKind.Response).ToList(), ids, activity.ReplyEnds) is { } places)
         {
             // As the card's main voice: the main agent's own words when the host skimmed them; a reply it lacks whole is not the live one finished.
             var (n, (whole, cut)) = (0, activity.Source?.Response is null && activity.Response is not null ? (activity.Response, activity.ResponseTruncated) : (activity.Own?.Response, activity.Own?.ResponseTruncated));
-            named = HistoryBudget.Fit(named with { Parts = [.. named.Parts.Select(p => p.Kind != HistoryPartKind.Response || ids[n++] is not { } id ? p
+            named = HistoryBudget.Fit(named with { Parts = [.. named.Parts.Select(p => p.Kind != HistoryPartKind.Response || places[n++] is not (>= 0 and var k) || ids[k] is not { } id ? p
                 : id != activity.ResponseId ? p with { Id = id } : whole is not null && cut != true ? p with { Id = id, Text = whole, Truncated = null } : p)] });
         }
         return [.. turns.Take(turns.Count - 1), named];
+
+        // Which of the main agent's replies each keeper reply is (-1: none), or null when that is not known. By place; but a keeper turn can
+        // also hold a delegate's words, as the runtime streams them as the session's (S59): then by how each of the main agent's ends, in order.
+        static int[]? Places(List<HistoryPart> replies, IReadOnlyList<string?> ids, IReadOnlyList<string?>? ends)
+        {
+            if (replies.Count <= ids.Count) { return [.. Enumerable.Range(0, replies.Count)]; }
+            if (ends is null || ends.Count != ids.Count) { return null; }
+            var k = 0;
+            var places = replies.Select(p => k < ends.Count && ends[k] is { } end && Plain(p.Text ?? "").EndsWith(end, StringComparison.Ordinal) ? k++ : -1).ToArray();
+            return k == ids.Count ? places : null;
+        }
     }
 
     const string FileLine = "[Resource link: ";

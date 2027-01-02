@@ -287,6 +287,23 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(("r0", "one two"), (part.Id, part.Text));
     }
 
+    // S59: the keeper's turn also holds what a delegate said (the runtime streams its words as the session's), so it has more replies than
+    // the main agent wrote. The main agent's reply is still named as activity names it, and the delegate's words keep the keeper's name.
+    [Fact]
+    public async Task A_reply_is_named_as_activity_names_it_when_the_keeper_also_holds_a_delegates_words()
+    {
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 103, "grade these", Copilot.Assistant("", 2, tools: ["w1"]), Copilot.TurnEnd(3), Copilot.TurnStart(4),
+            Copilot.User("fix these", 5, agentId: "sub"), Copilot.TurnStart(5, agentId: "sub"), Copilot.Assistant("Found 3 more problems.", 6),
+            Copilot.TurnEnd(7), Copilot.Assistant("Tests first.", 8, agentId: "sub"));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var activity = source.Get(Headless)!.Activity;
+        var parts = SessionService.Live(new HistoryResult { Turns = [Said("k1", "grade these", "Found 3 more problems.", "Tests first.")] }, activity)
+            .Turns![0].Parts.Select(p => (p.Id, p.Text));
+        Assert.Equal([(activity.ResponseId!, "Found 3 more problems."), ("r1", "Tests first.")], parts);
+    }
+
     // Q35 R2 (#10719): a turn the live reply outgrows is cut, and the page says it is partial.
     [Fact]
     public void A_turn_its_live_reply_outgrows_makes_the_page_partial()
