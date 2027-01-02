@@ -17,19 +17,23 @@ public static partial class InstallStateFile
     // an installation not yet converted, which runs from current\.
     public static InstallState? Adopt(string root, string? runningFolder = null)
     {
-        try
-        {
-            if (Pointer(root) is { } pointed) { return pointed; }
-            var folders = VerifiedFolders(root);
-            if (folders.Count == 0) { return null; }
-            var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
-            var newest = folders[^1];
-            return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
-                VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
-            or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
-        { return null; }
+        try { return Adopted(root, runningFolder); }
+        catch (Exception e) when (Unreadable(e)) { return null; }
+    }
+
+    static bool Unreadable(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+        or InvalidOperationException or NotSupportedException or System.Security.SecurityException;
+
+    // Adopt, except that folders that could not be listed throw rather than read as none.
+    static InstallState? Adopted(string root, string? runningFolder = null)
+    {
+        if (Pointer(root) is { } pointed) { return pointed; }
+        var folders = VerifiedFolders(root);
+        if (folders.Count == 0) { return null; }
+        var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
+        var newest = folders[^1];
+        return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
+            VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
     }
 
     static bool SameFolder(string root, string folder, string other) => string.Equals(
@@ -62,12 +66,16 @@ public static partial class InstallStateFile
     }
 
     // Oldest first. A folder counts when SlotPointer.Remember left its verification beside it: that is written only
-    // after every file was checked against the package. Whether it still verifies is for whoever starts it.
-    static List<VersionRef> VerifiedFolders(string root)
+    // after every file was checked against the package. Whether it still verifies is for whoever starts it. More
+    // folders than are read is an IOException, not the first ones: orphans listed first could hide current's, and a
+    // caller would decide (and write) a return from a partial list (Q36 on #10399).
+    internal static List<VersionRef> VerifiedFolders(string root)
     {
         var slots = Path.Combine(root, "slots");
         if (Linked(slots) || !Directory.Exists(slots)) { return []; }
-        return [.. Directory.EnumerateDirectories(slots).Take(MostFolders).Where(d => !Linked(d))
+        var listed = Directory.EnumerateDirectories(slots).Take(MostFolders + 1).ToList();
+        if (listed.Count > MostFolders) { throw new IOException($"more than {MostFolders} folders in slots"); }
+        return [.. listed.Where(d => !Linked(d))
             .Select(d => VersionRef.FromFolderName(Path.GetFileName(d)))
             .OfType<VersionRef>()
             .Where(f => Path.Combine(slots, Path.GetFileName(f.Folder) + ".verified.json") is var kept && !Linked(kept) && new FileInfo(kept) is { Exists: true, Length: > 0 and <= 1 << 20 })
@@ -77,18 +85,18 @@ public static partial class InstallStateFile
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
-    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws: a root that is no path
-    // names no folder, so nothing may run from it.
+    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws: a root that is no path,
+    // or version folders that could not all be listed, names no folder, so nothing may run from it.
     public static IReadOnlyList<string> NamedFolders(string root)
     {
         try
         {
-            var state = Read(root).State ?? Adopt(root);
+            var state = Read(root).State ?? Adopted(root);
             return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
                 : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
                     .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
         }
-        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException or UnauthorizedAccessException)
+        catch (Exception e) when (Unreadable(e))
         {
             return [];
         }
