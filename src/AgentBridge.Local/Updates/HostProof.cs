@@ -45,18 +45,21 @@ public static partial class InstallStateFile
     public static string? FolderOf(string payload) => UpdateOwner.RootOf(payload) is { } root
         ? Path.GetRelativePath(root, Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload))).Replace('\\', '/') : null;
 
-    // Beside the record, one per profile (each profile has its own host). Null for a name no profile folder may have, and
-    // for a root that is not a whole path: a relative one would land wherever this process happens to run.
-    public static string? ProofPath(string root, string profile) => Beside(root, $"host-proof.{profile}.json", profile);
+    // Beside the record, one per profile (each profile has its own host).
+    public static string? ProofPath(string root, string profile) => ProfilePath(root, "host-proof", profile);
 
     // The profile's measured switch (#8398, SwitchRecord), held to the same names and root as its proof.
-    // The supervisor's is the switch it made; the host's own (byHost) is every stop and start the host saw of itself.
-    public static string? SwitchPath(string root, string profile, bool byHost = false) =>
-        Beside(root, byHost ? $"host-switch.{profile}.host.json" : $"host-switch.{profile}.json", profile);
+    public static string? SwitchPath(string root, string profile) => ProfilePath(root, "host-switch", profile);
 
-    static string? Beside(string root, string name, string profile)
+    // A per-profile file beside the record: <root>\<kind>.<profile><suffix>.json, the suffix (".host", say) naming a
+    // second file of the same profile. Null for a name no profile folder may have, and
+    // for a root that is not a whole path: a relative one would land wherever this process happens to run.
+    // A profile name may hold dots, so "x.history" would name x's file with a ".history" suffix (#10807). Its dots are
+    // written as '~', which no profile name holds: the profile's part of a name never has a dot, so a suffix after it
+    // never reads as part of another profile's name. Every per-profile file, and any kept beside one, is named here.
+    public static string? ProfilePath(string root, string kind, string profile, string suffix = "")
     {
-        try { return ProfileFolders.IsValidProfile(profile) && Path.IsPathFullyQualified(root) ? Path.Combine(Path.GetFullPath(root), name) : null; }
+        try { return ProfileFolders.IsValidProfile(profile) && Path.IsPathFullyQualified(root) ? Path.Combine(Path.GetFullPath(root), $"{kind}.{profile.Replace('.', '~')}{suffix}.json") : null; }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
     }
 
