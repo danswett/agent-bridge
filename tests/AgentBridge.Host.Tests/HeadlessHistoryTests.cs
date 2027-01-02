@@ -228,6 +228,22 @@ public sealed class HeadlessHistoryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // #10776 review: the host cuts activity's prompt to its limit, which can end it partway through a file's line; only that line goes,
+    // and words that differ before the cut never match.
+    [Theory]
+    [InlineData(2010)]
+    [InlineData(2042)]
+    public void A_prompt_cut_partway_through_a_files_line_is_still_the_kept_one(int length)
+    {
+        var words = new string('a', length);
+        var said = Limits.KeepStart(words + "\n[Resource link: file:///C:/a/attachments/1-image.png]", Limits.UserMessage)!;
+        Assert.DoesNotContain("]", said);
+        var activity = new Activity { Turn = "t", UserMessage = said, UserMessageCut = true };
+        HistoryResult Page(string text) => new() { Turns = [new HistoryTurn { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = text } }] };
+        Assert.Equal("t", SessionService.Live(Page(words), activity).Turns![0].LiveId);
+        Assert.Null(SessionService.Live(Page("b" + words[1..]), activity).Turns![0].LiveId);
+    }
+
     static HistoryTurn Said(string id, string prompt, params string[] replies) => new()
     {
         Id = id, Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = prompt },
