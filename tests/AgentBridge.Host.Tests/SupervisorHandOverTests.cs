@@ -142,6 +142,47 @@ public sealed class SupervisorHandOverTests
         Assert.Equal(new HandOverResult(true, 2100), handOver.Accept());
         Assert.Contains("handing over: asked again; already leaving", logged);
     }
+    // Copilot on #10795: an ask paused in the switch-file read while another is accepted answers leaving too, never "unknown op".
+    [Fact]
+    public async Task An_ask_whose_switch_file_read_straddles_an_accepted_one_answers_leaving()
+    {
+        using var reading = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var calls = 0;
+        var handOver = new SupervisorHandOver(() => { if (Interlocked.Increment(ref calls) == 1) { reading.Set(); release.Wait(Patience); return false; } return true; },
+            _ => Task.FromResult(true), () => { }, () => { }, time, logged.Add);
+        var paused = Task.Run(handOver.Accept);
+        Assert.True(reading.Wait(Patience));
+
+        Assert.NotNull(handOver.Accept());
+        release.Set();
+
+        Assert.NotNull(await paused.WaitAsync(Patience));
+    }
+
+    // Copilot on #10795: the stop is asked for before anything is logged, and before the exit: a close that blocks in its
+    // own callbacks, one that never ends with the answer stalled too, or a log that blocks does not keep the stop back.
+    [Theory]
+    [InlineData("close-blocks")]
+    [InlineData("close-hangs-answer-stalled")]
+    [InlineData("log-blocks")]
+    public async Task The_stop_is_asked_for_before_the_exit_whatever_blocks(string fault)
+    {
+        using var release = new ManualResetEventSlim();
+        var handOver = new SupervisorHandOver(() => true,
+            _ => fault == "close-blocks" ? Task.FromResult(release.Wait(Patience)) : fault == "log-blocks" ? Task.FromResult(false) : new TaskCompletionSource<bool>().Task,
+            () => { Interlocked.Increment(ref stops); stopped.TrySetResult(); }, () => Interlocked.Increment(ref exits), time,
+            m => { if (fault == "log-blocks" && m.Contains("still in progress")) { release.Wait(Patience); } });
+        try
+        {
+            var asking = Task.Run(handOver.Accept);
+            if (fault == "log-blocks") { await asking.WaitAsync(Patience); _ = Task.Run(handOver.LeaveAsync); }
+            for (var spin = 0; !stopped.Task.IsCompleted && spin < 100; spin++) { time.Advance(TimeSpan.FromMilliseconds(100)); await Task.Delay(20); }
+
+            Assert.Equal((1, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
+        }
+        finally { release.Set(); }
+    }
     // A stop that hangs, throws, or a close that never answers: the host said it was leaving, and it leaves.
     [Theory]
     [InlineData("close-hangs")]
