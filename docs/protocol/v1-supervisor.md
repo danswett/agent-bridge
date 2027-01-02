@@ -53,6 +53,22 @@ Each refusal is an error reply whose text is for a person.
 v1 supervisors answer the control ops with "not handled by this supervisor yet", once the caller
 check has passed, until the slice of #8397 that handles each op lands.
 
+## The process
+
+`agent-bridge-hostw supervise` (`SupervisorMode`) runs for the root its image belongs to
+(`UpdateOwner.RootOf`, or its own folder for the root's copy), never elevated. Serving, it:
+
+- reports the install record's versions and each valid profile's host: `stopped` while its Stop
+  marker (`host.stopped`) is there, else `running` with the pid, start and version of this
+  installation's serving host (`SupervisorHosts.Running`, by pid and exact start), else
+  `notRunning`; `unknown`, never `notRunning`, when the running hosts cannot be read whole;
+- refuses control under any agent CLI running now (`LifecycleGuard.Scan`; an unreadable Node or
+  Bun counts as one), and every control op when they could not be listed in full;
+- sends `supervisor.changed` to all watchers at once every 2 s it changes; one that has not taken
+  it within 2 s is dropped and closed, so it holds up neither the others nor the stop (#8805).
+
+It starts, stops and rewrites nothing.
+
 ## Snapshot
 
 ```json

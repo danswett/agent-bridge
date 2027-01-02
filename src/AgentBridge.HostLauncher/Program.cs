@@ -17,6 +17,8 @@ Environment.SetEnvironmentVariable(AgentBridge.Local.HostLauncherContract.Stable
 AgentBridge.Local.HostEnvironment.ScrubProcess();
 // The update coordinator's own run of this image (update-coordinator.md), only for --coordinator-v1.
 if (CoordinatorMode.Requested(args)) { return await CoordinatorMode.RunAsync(args); }
+// The update supervisor (#8401), answered by this copy; it does nothing until the root's update-owner.json names it.
+if (SupervisorMode.Requested(args)) { return await SupervisorMode.RunAsync(args); }
 // A person's slots on|off|status (SlotsMode), answered by this copy, the root's too: never forwarded to a slot or a host.
 if (SlotsMode.Requested(args)) { return await SlotsMode.RunAsync(args, LauncherLog.For(LauncherLog.ProfileFolder([]))); }
 // A root copy beside Update.exe only forwards to the active slot's own copy (SlotEntry, #6636).
