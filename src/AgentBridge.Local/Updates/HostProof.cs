@@ -50,7 +50,9 @@ public static partial class InstallStateFile
     public static string? ProofPath(string root, string profile) => Beside(root, $"host-proof.{profile}.json", profile);
 
     // The profile's measured switch (#8398, SwitchRecord), held to the same names and root as its proof.
-    public static string? SwitchPath(string root, string profile) => Beside(root, $"host-switch.{profile}.json", profile);
+    // The supervisor's is the switch it made; the host's own (byHost) is every stop and start the host saw of itself.
+    public static string? SwitchPath(string root, string profile, bool byHost = false) =>
+        Beside(root, byHost ? $"host-switch.{profile}.host.json" : $"host-switch.{profile}.json", profile);
 
     static string? Beside(string root, string name, string profile)
     {
