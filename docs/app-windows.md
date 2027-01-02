@@ -1531,7 +1531,7 @@ product runs the supervisor until `update-owner.json` names it.
 
 **Where.** Beside the install record and the host's proof, one per profile:
 `<root>\host-switch.<profile>.json` (the last switch, replaced whole by a rename) and
-`host-switch.<profile>.history.json` (the last 50, oldest first). A machine with no
+`host-switch.<profile>.history.json` (the last 50, oldest first), each dot in the profile's name written as `~` (#10807). A machine with no
 installation (a build folder) has none. (`SwitchRecord` in `AgentBridge.Local/Updates`.)
 
 **The numbers.** *Host away* is the old host gone (`exited`) to the new one serving: the
@@ -1552,7 +1552,7 @@ switch: host away 0.7 s (hand-over 0.4 of 3: ask->stop ?, stop->exit ?; exit->st
 
 **The host's own record.** A restart from Settings, a stop or a crash is no switch the
 supervisor makes, so the host keeps its own record of every stop and start beside the
-supervisor's: `host-switch.<profile>.host.json` and its `.history.json`
+supervisor's: `host-switch.<profile>.host.json` (dots as `~`) and its `.history.json`
 (`HostSwitch`). Whoever leaves writes it and whoever comes back completes it. Leaving:
 `asked` (who and why: `cause=` `update`, `restart`, `stop` or `unknown`, and `by=`; an ask
 while another stop holds its fence is not its cause, and a fence given back takes its ask
