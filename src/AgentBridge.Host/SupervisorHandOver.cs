@@ -44,8 +44,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         catch (Exception e) when (e is not OutOfMemoryException) { owned = false; }
         // Copilot on #10795: looked at again, for an ask accepted while this one read the switch file.
         if (!owned) { lock (sync) { if (accepted is null) { return null; } } }
-        bool first;
-        TimeSpan left;
+        bool first; TimeSpan left;
         lock (sync)
         {
             first = accepted is null;
@@ -61,11 +60,8 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         // Copilot on #8507: shut with the ask, before the answer may stall on the pipe; LeaveAsync waits for the rest. Only the
         // first ask closes, and outside this lock: the close takes PlannedStops' and the gate's locks and runs their callbacks
         // (the lane pump's stop, a waiting restart's cancellation, a revoked lease's expiry), any of which may block.
-        if (first)
-        {
-            try { Volatile.Write(ref closing, closeToNewWork(Grace)); }
-            catch (Exception e) when (e is not OutOfMemoryException) { Volatile.Write(ref closing, Task.FromException<bool>(e)); }
-        }
+        try { if (first) { Volatile.Write(ref closing, closeToNewWork(Grace)); } }
+        catch (Exception e) when (e is not OutOfMemoryException) { Volatile.Write(ref closing, Task.FromException<bool>(e)); }
         Say(first ? $"handing over: asked to leave; out within {LeaveWithin.TotalSeconds:0.#} s whatever is in progress" : "handing over: asked again; already leaving");
         return new(true, (int)Math.Max(0, left.TotalMilliseconds));
     }
@@ -77,9 +73,8 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         string? said = null;
         try
         {
-            // Shut to new work from here; the wait is only for what is already typing. False is what refuses a host.stop; here it
-            // is only said. Copilot on #10795: bounded to HeadStart + Grace after the ask, so even with the answer stalled and the
-            // close hung the stop is asked for a whole Grace before the exit.
+            // The wait is only for typing already under way; false, which refuses a host.stop, is only said. It ends HeadStart +
+            // Grace after the ask (Copilot on #10795): with the answer stalled and the close hung, the stop is a Grace before the exit.
             long asked;
             lock (sync) { asked = accepted ?? time.GetTimestamp(); }
             var within = HeadStart + Grace - time.GetElapsedTime(asked);
