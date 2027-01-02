@@ -69,7 +69,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         var result = await AppendAsync(account(), request, peer, ct, first: false);
         // Only a sender marked the owner's (Eng R8): agent mail can come without a Sender (LiteDeliver's typed path when the session turns
         // inbox-owned under it, ReplyService routing it to the inbox), and must not wake. Unmarked person paths wait for MaxHeld.
-        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued)
+        // Not on a host handing over, where a retry only replays its outcome (Copilot on #10794).
+        if (request.Sender is { Owner: true } && result.Outcome == AnswerOutcome.Queued && Leaving?.Invoke() != true)
         {
             try { PersonWrote?.Invoke(request.Id); }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"inbox: a held session could not be woken for a person's message ({e.GetType().Name})"); }
