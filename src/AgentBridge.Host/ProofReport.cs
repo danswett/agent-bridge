@@ -25,6 +25,8 @@ sealed record ProofInputs
     public TimeProvider Time { get; init; } = TimeProvider.System;
     // Where the two store reads run, off the look. The tests run them inline, so each has landed by the next look.
     public Action<Action> Off { get; init; } = call => ThreadPool.QueueUserWorkItem(_ => call());
+    // Told, with how long, each time the report is about to wait on Time; the tests move their fake clock only then.
+    public Action<TimeSpan> Waiting { get; init; } = _ => { };
 }
 
 // #8403 (epic #8397): the host's proof that it serves, said on every start (HostProof says what each member means). It runs
@@ -82,7 +84,9 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             {
                 var left = Within - time.GetElapsedTime(began);
                 var serving = host.Serving();
-                if (serving && !pipe && left > TimeSpan.Zero) { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false); }
+                // An answer counts only inside the budget: one that returns after it (a probe that blocked) proves nothing.
+                if (serving && !pipe && left > TimeSpan.Zero)
+                { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false) && time.GetElapsedTime(began) < Within; }
                 // A pass under way says nothing new: the last whole one stands.
                 var pass = serving ? (seen = host.Pass() ?? seen) : null;
                 string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
@@ -116,7 +120,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                         + $"{proof.Keepers} keeper(s), relay {proof.Relay.ToString().ToLowerInvariant()}{(unresolved.Count == 0 ? "" : $"; unresolved: {string.Join("; ", unresolved)}")}");
                     return;
                 }
-                await Task.Delay(Poll, time, stopping).ConfigureAwait(false);
+                await DelayAsync(Poll, stopping).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
@@ -138,11 +142,24 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         return made.Task;
     }
 
+    // The timer is set before Waiting is told, so a clock moved at once still ends it.
+    Task DelayAsync(TimeSpan wait, CancellationToken stopping)
+    {
+        var delay = Task.Delay(wait, host.Time, stopping);
+        host.Waiting(wait);
+        return delay;
+    }
+
     // One bounded try: no answer in the wait, or a failure, is "not yet", and the next look tries again.
     async Task<bool> AnswersAsync(TimeSpan wait, CancellationToken stopping)
     {
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        try { return await host.PipeAnswers(bound.Token).WaitAsync(wait, host.Time, stopping).ConfigureAwait(false); }
+        try
+        {
+            var answer = host.PipeAnswers(bound.Token).WaitAsync(wait, host.Time, stopping);
+            if (!answer.IsCompleted) { host.Waiting(wait); }
+            return await answer.ConfigureAwait(false);
+        }
         catch (Exception e) when (e is not OutOfMemoryException && !stopping.IsCancellationRequested) { return false; }
         finally { bound.Cancel(); }
     }
