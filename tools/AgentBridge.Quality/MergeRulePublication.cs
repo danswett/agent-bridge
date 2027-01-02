@@ -58,7 +58,8 @@ internal static partial class MergeRuleCommand
             } while (judged.Count > 0 && combined.State == "success" && invalidated && !probed);
             if (judged.Count == 0) return new(judged, combined, false, false, 0, "head moved");
         }
-        var problems = judged.Any(j => j.Verdict.State == "error") ? 1 : 0;
+        // A stack top's error is the stacks' alone (posted, but no problem of the run): only a head into the base can withhold the sweep's checkpoint.
+        var problems = judged.Any(j => j.Verdict.State == "error" && !j.Pr.StackTop) ? 1 : 0;
         // Transient main errors retain an earlier non-success; earlier success becomes pending.
         var kept = false;
         if (combined.State == "error" && session.Main is { State: "error", Transient: true } && Previous(config, judged[0].Pr) is { } earlier)

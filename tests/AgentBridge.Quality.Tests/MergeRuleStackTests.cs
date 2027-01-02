@@ -14,7 +14,7 @@ public partial class MergeRuleTests
 
     // #41 into main, #42 on it, #43 on top: lowest first, as GitHub lists a stack.
     static string Stacks(string mid = Mid, string bottomState = "open", string? bottomMerged = null, int[]? only = null, string @base = "main") =>
-        JsonSerializer.Serialize(new[] { new { number = 8097, @base = new { @ref = @base }, open = true, pull_requests = new[]
+        JsonSerializer.Serialize(new[] { new { id = 5406231, number = 8097, node_id = "PRS_x", url = "https://api.github.com/repos/danswett/agent-bridge/stacks/8097", @base = new { @ref = @base }, open = true, created_at = "2026-12-17T23:40:22Z", pull_requests = new[]
         {
             new { number = 41, state = bottomState, merged_at = bottomMerged, head = new { @ref = "layer-1", sha = Older } },
             new { number = 42, state = "open", merged_at = (string?)null, head = new { @ref = "layer-2", sha = mid } },
