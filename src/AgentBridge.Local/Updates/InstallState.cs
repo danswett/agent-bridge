@@ -81,6 +81,9 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
     public bool Owes(string profile) => (Unproven ?? []).Any(p => Reconcile.SameProfile(p, profile));
     public InstallState Owing(string profile) => Owes(profile) ? this : this with { Unproven = [.. Unproven ?? [], profile] };
     public InstallState Proved(string profile) => this with { Unproven = [.. (Unproven ?? []).Where(p => !Reconcile.SameProfile(p, profile))] };
+    // Only the debts of profiles meant to run: nothing proves a stopped profile's, and kept they fill the record (#10799).
+    public InstallState OwedBy(IReadOnlyList<string> profiles) =>
+        this with { Unproven = [.. (Unproven ?? []).Where(p => profiles.Any(listed => Reconcile.SameProfile(p, listed)))] };
 
     // A release that failed its proof this many times is not switched to again by itself...
     public const int FailedProofLimit = 3;

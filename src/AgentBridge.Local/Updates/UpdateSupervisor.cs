@@ -30,6 +30,8 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
             return new Step.Nothing("the version folders could not be read");
         }
         var step = Reconcile.Next(new(read, state, adoptable, folders, seen.Profiles, seen.Hosts, seen.Offered, time.GetUtcNow()));
+        // Every record this look writes owes proofs only for the profiles it saw listed (#10799).
+        InstallState? Write(InstallState? expected, InstallState next) => this.Write(expected, next.OwedBy(seen.Profiles));
         switch (step)
         {
             case Step.RebuildState rebuild:

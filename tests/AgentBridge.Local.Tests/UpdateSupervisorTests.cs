@@ -93,6 +93,21 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(Broken, Assert.Single(machine.AliveNow).Version);
     }
 
+    // #10799: 32 proofs owed by profiles a person has since stopped filled the record, and nothing would ever prove them,
+    // so the repair of a listed profile's missing host could not be written. The record keeps only listed profiles' debts.
+    [Fact]
+    public void Owed_proofs_of_profiles_no_longer_listed_do_not_stop_a_missing_host_being_repaired()
+    {
+        Verified(Works);
+        string[] stopped = [.. Enumerable.Range(1, InstallStateFile.MostOwedProofs).Select(i => $"stopped{i:D2}")];
+        var before = InstallStateFile.Write(root, null, new InstallState(Works) with { Unproven = stopped }).Written!;
+        var machine = new FakeHostProcesses(before);
+
+        Assert.Equal(new Step.Switch("default", Works, null), Look(machine));
+        Assert.Equal(("default", Works), (Assert.Single(machine.AliveNow).Seen.Profile, machine.AliveNow.Single().Version));
+        Assert.Empty(InstallStateFile.Read(root).State!.Unproven ?? []);
+    }
+
     // A folder with one file, its package, and the kept verification SlotPointer.Remember writes for them, then `damage`.
     void Payload(VersionRef version, string damage = "")
     {
