@@ -225,6 +225,22 @@ public static class SlotLayout
         return JsonDocument.Parse(WithoutBom(bytes), new() { AllowDuplicateProperties = false, MaxDepth = 8 });
     }
 
+    // The pointer's target for slots/<name>, which a launch's Recall requires a kept verification's Target to equal
+    // (#10783); null when there is no pointer a launcher would load, or it does not name that folder.
+    internal static JsonElement? PointerTarget(string root, string name)
+    {
+        try
+        {
+            var pointer = Path.Combine(root, "active-slot.json");
+            NoLinksBelow(root, pointer);
+            using var document = Read(pointer);
+            return PointerShape(document.RootElement) && ((string[])["Current", "Previous"]).Select(k => document.RootElement.TryGetProperty(k, out var t) ? t : default)
+                .FirstOrDefault(t => t.ValueKind == JsonValueKind.Object && string.Equals(SlotName(t), name, StringComparison.OrdinalIgnoreCase)) is { ValueKind: JsonValueKind.Object } target
+                ? target.Clone() : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
+    }
+
     // What SlotPointer.LoadState (with CheckReference) accepts, and no more: exactly Current, Previous and Generation
     // (> 0), each target exactly {Slot, Package}, each Slot exactly {RelativePath, Version, Digest, ManifestIdentity}, and
     // its folder slots/<safe name>. Whether the name binds the version and digest is not part of it (the launcher loads

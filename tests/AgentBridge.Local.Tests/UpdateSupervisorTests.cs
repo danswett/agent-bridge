@@ -102,9 +102,10 @@ public sealed class UpdateSupervisorTests : IDisposable
         if (!damage.Contains("gone")) { File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), damage.Contains("length") ? "package2" : "package"); }
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
+        string Target(string? manifest) => $$"""{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(manifest is null ? "" : $",\"ManifestIdentity\":\"{manifest}\"")}}},"Package":"packages/p.nupkg"}""";
+        if (damage.Contains("drifted")) { File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{Target("renamed")}},"Generation":1}"""); }
         File.WriteAllText(folder + ".verified.json", $$"""
-            {"Target":{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(damage.Contains("manifest") ? "" : ",\"ManifestIdentity\":\"m\"")}}},
-            "Package":"packages/p.nupkg"},"PackageLength":7,
+            {"Target":{{Target(damage.Contains("manifest") ? null : "m")}},"PackageLength":7,
             "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],
             "Required":[{{(damage.Contains("required") ? "\"lib/gone.dll\"" : "")}}]}
             """);
@@ -137,6 +138,7 @@ public sealed class UpdateSupervisorTests : IDisposable
     [InlineData("a directory holds no expected file", false)]
     [InlineData("the package is gone", false)]
     [InlineData("the target names no manifest", false)]
+    [InlineData("the target drifted from the pointer's", false)]
     public void A_damaged_current_with_its_verification_kept_and_no_previous_is_prepared_once_its_host_fails(string damage, bool held)
     {
         Payload(Works, damage);
