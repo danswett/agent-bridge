@@ -99,7 +99,6 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
         LiteReceiver.DeliveryFailed,
         LiteCodes.NotReplyTarget, LiteCodes.Busy, LiteCodes.LaneStopped, LiteCodes.ComposerNotEmpty, LiteCodes.NoSuchSession,
         LiteCodes.SessionResolutionIncomplete, LiteCodes.QueueHeld, LiteCodes.StatusFull,
-        LiteSendLimits.Code,
         LiteSenderOutbox.Reused, LiteSenderOutbox.Full, LiteSenderOutbox.Unwritable,
         LiteAttachments.Unsupported, LiteAttachments.Failed,
         AgentLiteSender.BadMachine, AgentLiteSender.NoSuchMachine,
