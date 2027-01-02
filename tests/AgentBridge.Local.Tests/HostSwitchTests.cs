@@ -19,9 +19,14 @@ public sealed class HostSwitchTests : IDisposable
     void After(double seconds) => clock.Advance(TimeSpan.FromSeconds(seconds));
 
     // Read behind the caller, like every write and every log line: waited for here so each test starts from a known record.
-    HostSwitch Host(string run, string version = "0.1.2", ISwitchStore? store = null, Action<string>? log = null)
+    // A host on the file leaves with a long ExitWait, so a loaded machine never drops the departure the next host reads;
+    // one on a stub store keeps the product's 250 ms, which Leaving_waits_a_quarter_second... pins.
+    HostSwitch Host(string run, string version = "0.1.2", ISwitchStore? store = null, Action<string>? log = null, TimeSpan? exitWait = null)
     {
-        var host = new HostSwitch(store ?? new SwitchFile(Path_), version, log ?? logged.Add, "slot", clock.GetUtcNow(), clock, (_, _) => window.Task, run);
+        HostSwitch Make(TimeSpan? wait) => wait is { } w
+            ? new(store ?? new SwitchFile(Path_), version, log ?? logged.Add, "slot", clock.GetUtcNow(), clock, (_, _) => window.Task, run) { ExitWait = w }
+            : new(store!, version, log ?? logged.Add, "slot", clock.GetUtcNow(), clock, (_, _) => window.Task, run);
+        var host = Make(exitWait ?? (store is null ? Prompt : null));
         if (store is null && log is null) { host.Flushed.Wait(Prompt); }
         return host;
     }
