@@ -149,10 +149,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (store is null) { return new(AnswerOutcome.Busy, Unavailable); }
         try
         {
-            // New work, a held first prompt included, is busy on a host that is leaving. Copilot on #10794: a retry of a reply already
-            // taken is told its retained outcome instead, and one that may be held but cannot be matched here is unconfirmed: busy would
-            // tell its sender nothing was sent.
-            if (Leaving?.Invoke() == true) { return LeavingReply(store, owner, request, peer, first ? files : null); }
+            // New work is busy on a host that is leaving. Copilot on #10794: a retry of a reply already taken is told its retained outcome
+            // instead, and one that may be held but cannot be matched here is unconfirmed: busy would tell its sender nothing was sent. Q43
+            // on #10796: a launch's first prompt is appended all the same (its launch answered Started, so nobody would retry it), unwoken.
+            if (Leaving?.Invoke() == true && !first) { return LeavingReply(store, owner, request, peer); }
             // Read before the store finds a request it already took (a replay across an ownership flip): unconfirmed, never a busy its sender
             // vouches nothingSent; only InboxReplies' gate, after that lookup, is a not-owned busy (#10727 review). A held first prompt stays busy
             // for its own retry; a reply behind it is then first-prompt-pending busy, which is vouched, and rightly: that reply reached no store.
@@ -162,7 +162,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             if (!first && store.LaunchOf(request.Id) is { } launch && held.ContainsKey(launch) &&
                 await DeliverHeldAsync(launch, request.Id, ct) is { Outcome: AnswerOutcome.Busy })
             { return new(AnswerOutcome.Busy, "inbox:first-prompt-pending"); }
-            var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
+            var replies = new InboxReplies(owner, () => store, session => { if (Leaving?.Invoke() != true) { _ = WakeAsync(session); } }, clock);
             // A launch's attachments were staged when its first prompt was held: that append names them as staged then.
             return request.Attachments is { Count: > 0 } && !first
                 ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct, files);
@@ -176,11 +176,11 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
-    ReplyResult LeavingReply(InboxStore store, string owner, ReplyRequest request, string? peer, IReadOnlyList<InboxPromptFile>? files)
+    ReplyResult LeavingReply(InboxStore store, string owner, ReplyRequest request, string? peer)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key) || store.Sent(key) is null) { return new(AnswerOutcome.Busy, HandingOver); }
         // An attachment reply is matched with the files it was staged with, which a retry's staged claim holds: not looked up here.
-        return (request.Attachments is { Count: > 0 } && files is null ? null : new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer, files))
+        return (request.Attachments is { Count: > 0 } ? null : new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer))
             ?? new(AnswerOutcome.Unconfirmed, HandingOver);
     }
 
