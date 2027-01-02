@@ -16,7 +16,7 @@ public sealed class ProofReportTests : IDisposable
     readonly List<string> logged = [];
     readonly List<string> headless = [];
     readonly List<string> keepers = [];
-    bool serving = true, pipe = true, writes;
+    bool serving = true, pipe = true, writes, late;
     SessionStopSafetySnapshot? pass = Pass();
     RelayState relay = RelayState.Connecting;
     string? fault, throws;
@@ -36,25 +36,31 @@ public sealed class ProofReportTests : IDisposable
     ProofReport Report() => new(new ProofInputs
     {
         Version = "0.1.2", Payload = Payload, Profile = "default", Root = writes ? root : null, Serving = () => serving,
-        PipeAnswers = _ => pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task,
+        PipeAnswers = _ => { if (late) { time.Advance(ProofReport.Within + TimeSpan.FromSeconds(1)); } return pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task; },
         Pass = () => throws == "pass" ? throw new IOException("pass") : pass,
         Headless = id => { if (throws != "keepers") { blocked?.Wait(); } return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
         KeeperSessions = () => { if (throws == "keepers") { blocked?.Wait(); throw new IOException("store"); } lock (keepers) { return [.. keepers]; } },
         Relay = () => relay, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
-        Off = call => { if (blocked is null) { call(); } else { Task.Run(call); } },
+        Off = call => { if (blocked is null) { call(); } else { Task.Run(call); } }, Waiting = wait => waits.Writer.TryWrite(wait),
     }, m => { lock (logged) { logged.Add(m); } });
 
-    // Runs the report to its end, moving the clock a look at a time; `during` runs after the fifth look.
+    // Each wait the report is about to make on the clock, and how long: the clock moves only once the report waits on it.
+    readonly System.Threading.Channels.Channel<TimeSpan> waits = System.Threading.Channels.Channel.CreateUnbounded<TimeSpan>();
+
+    // Runs the report to its end, moving the clock only when the report waits on it, by as much as it waits; `during`
+    // runs at the fifth wait.
     async Task<TimeSpan> RunAsync(ProofReport report, Action? during = null)
     {
         var began = time.GetUtcNow();
         // Off this thread, as Start runs it: a report that blocks fails here rather than hanging the test.
         var running = Task.Run(() => report.RunAsync(CancellationToken.None));
-        for (var looks = 0; !running.IsCompleted && looks < 400; looks++)
+        for (var looks = 0; looks < 400; looks++)
         {
-            await Task.Delay(5);
+            var next = waits.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+            if (await Task.WhenAny(running, next) == running) { break; }
+            var wait = await next;
             if (looks == 4) { during?.Invoke(); }
-            time.Advance(TimeSpan.FromMilliseconds(250));
+            time.Advance(wait);
         }
         await running.WaitAsync(TimeSpan.FromSeconds(30));
         // How long the report took by its own account, not by how far this loop then moved the clock.
@@ -87,18 +93,20 @@ public sealed class ProofReportTests : IDisposable
     [InlineData("pipe")]
     [InlineData("stores")]
     [InlineData("sessions")]
+    // A probe that answers only once the 20 s are over (it blocked, and answered synchronously) proves nothing (Copilot, #10780).
+    [InlineData("late")]
     public async Task Each_thing_the_host_controls_is_required_and_what_is_missing_at_20_s_is_said(string missing)
     {
-        (pipe, serving, pass) = (missing != "pipe", missing != "stores", missing == "sessions" ? null : pass);
+        (pipe, serving, pass, late) = (missing != "pipe", missing != "stores", missing == "sessions" ? null : pass, missing == "late");
         var report = Report();
 
         var took = await RunAsync(report);
 
         var proof = report.Now();
-        Assert.Equal(ProofReport.Within, took);
+        Assert.Equal(ProofReport.Within + (late ? TimeSpan.FromSeconds(1) : TimeSpan.Zero), took);
         Assert.True(proof.Final);
         Assert.False(proof.ToProof().Serving);
-        Assert.Equal((missing is not ("pipe" or "stores"), missing != "stores", missing is "pipe"), (proof.PipeAnswered, proof.StoresOpen, proof.Reattached));
+        Assert.Equal((missing is not ("pipe" or "stores" or "late"), missing != "stores", missing is "pipe" or "late"), (proof.PipeAnswered, proof.StoresOpen, proof.Reattached));
         Assert.Contains("proof: not serving", Assert.Single(logged));
     }
 
