@@ -536,7 +536,7 @@ public class RosterTests
         public void Log<TState>(Microsoft.Extensions.Logging.LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception? e, Func<TState, Exception?, string> format) => lines.Add(format(state, e));
     }
 
-    static RelayMetrics Metrics() => new(new TestMeterFactory(), () => 0);
+    internal static RelayMetrics Metrics() => new(new TestMeterFactory(), () => 0);
 
     sealed class TestMeterFactory : System.Diagnostics.Metrics.IMeterFactory
     {
