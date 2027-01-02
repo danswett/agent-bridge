@@ -43,7 +43,7 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 if (hosts.Start(start.Profile, start.Version) is null)
                 {
                     log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}");
-                    Recheck(start.Version);
+                    Recheck(start.Version, state!);
                 }
                 break;
             case Step.Switch to:
@@ -54,7 +54,7 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                     v => folders.Any(f => f.Verifies && Reconcile.SameFolder(f.Version.Folder, v.Folder)), ct).ConfigureAwait(false);
                 // A host put back on current that failed its proof, and was counted: its payload may be why (#10783).
                 var now = time.GetUtcNow();
-                if (to.To == state!.Current && outcome.State.FailedProofsOf(to.To.Version, now) > state.FailedProofsOf(to.To.Version, now)) { Recheck(to.To); }
+                if (to.To == state!.Current && outcome.State.FailedProofsOf(to.To.Version, now) > state.FailedProofsOf(to.To.Version, now)) { Recheck(to.To, outcome.State); }
                 break;
             case Step.Nothing nothing:
                 log($"supervisor: {nothing.Why}");
@@ -64,10 +64,15 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
     }
 
     // The look trusts a kept verification; a current whose host failed is checked against it again, and a payload that no
-    // longer matches loses it, so the next look prepares the folder instead of starting it again (#10783).
-    void Recheck(VersionRef current)
+    // longer matches loses it, so the next look prepares the folder instead of starting it again (#10783). Once per
+    // counted failure: a start refused again under the same hold is not hashed again.
+    void Recheck(VersionRef current, InstallState counted)
     {
-        switch (InstallStateFile.Reverify(root, current))
+        var failure = counted.FailedProofs.FirstOrDefault(p => p.Version == current.Version);
+        if (failure is not null && InstallStateFile.Rechecked(root, current, failure)) { return; }
+        var verifies = InstallStateFile.Reverify(root, current);
+        if (failure is not null && verifies is not null) { InstallStateFile.MarkRechecked(root, current, failure); }
+        switch (verifies)
         {
             case false:
                 log(InstallStateFile.ForgetVerification(root, current)

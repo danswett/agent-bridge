@@ -133,6 +133,26 @@ public static partial class InstallStateFile
         catch (Exception e) when (Unreadable(e)) { return false; }
     }
 
+    // Which counted failure of which folder was last checked again, beside the record: a held Current whose start keeps
+    // being refused is hashed once for that failure, not on every look. Lost or damaged, it is checked once more.
+    const string RecheckedFileName = "rechecked.txt";
+
+    static string RecheckKey(VersionRef version, FailedProof failure) =>
+        $"{version.Folder} {failure.Count} {failure.LastAt.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
+    internal static bool Rechecked(string root, VersionRef version, FailedProof failure)
+    {
+        try { return Bytes(Path.Combine(root, RecheckedFileName), 1024, out _) is { } bytes && System.Text.Encoding.UTF8.GetString(bytes) == RecheckKey(version, failure); }
+        catch (Exception e) when (Unreadable(e)) { return false; }
+    }
+
+    internal static void MarkRechecked(string root, VersionRef version, FailedProof failure)
+    {
+        var path = Path.Combine(root, RecheckedFileName);
+        try { if (!Linked(path)) { File.WriteAllText(path, RecheckKey(version, failure)); } }
+        catch (Exception e) when (Unreadable(e)) { }
+    }
+
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the

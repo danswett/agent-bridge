@@ -145,6 +145,25 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
     }
 
+    // A held Current whose start keeps being refused is checked once for the failure that held it, not hashed again on
+    // every look: a payload damaged after that check waits for the next counted failure.
+    [Fact]
+    public void A_held_current_whose_payload_matched_is_not_checked_again_on_the_next_look_for_the_same_failure()
+    {
+        Payload(Works, damaged: false);
+        var machine = new FakeHostProcesses(new(Works));
+        InstallStateFile.Write(root, null, new(Works, null, null, 0, [new(Works.Version, InstallState.FailedProofLimit, machine.Time.GetUtcNow())]));
+        machine.CannotStart.Add(Works.Version);
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
+
+        Assert.IsType<Step.StartHost>(Look());
+        File.WriteAllText(Path.Combine(root, Works.Folder, "lib", "host.dll"), "the hosT");
+        Assert.IsType<Step.StartHost>(Look());
+        Assert.True(File.Exists(Path.Combine(root, Works.Folder) + ".verified.json"));
+    }
+
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()
