@@ -349,6 +349,7 @@ It runs on every start, beside it and never in its way: it reads what the host a
 pass once the host serves (only a pass after that counts), its store reads run off
 its own look, and it looks four times a second until it is final (all three proved and every headless session's keeper
 registered) or for 20 s. `host.proof` answers it at any moment ([local-pipe.md](protocol/local-pipe.md)), and it is also
-written to `host-proof.<profile>.json` in the installation's root, replaced on each change and then left alone. Dark: all
+written to `host-proof.<profile>.json` in the installation's root (each dot in the profile's name written as `~`, so no
+profile's file is another's with a suffix, #10807), replaced on each change and then left alone. Dark: all
 of this happens only where `update-owner.json` names the supervisor; elsewhere no report runs and `host.proof` answers
 `unknown op`. The host never reads the file, and nothing in the host waits for the report or for the relay.
