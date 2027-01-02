@@ -133,7 +133,7 @@ public static partial class PackageProcesses
         return installation is null ? [] : [Path.Combine(installation, "AgentBridge.exe"), Path.Combine(installation, "agent-bridge-hostw.exe")];
     }
 
-    static string? Profile(string? commandLine, string kind, out bool demo)
+    internal static string? Profile(string? commandLine, string kind, out bool demo)
     {
         demo = false;
         if (NativeHostProcesses.PlainArguments(commandLine) is not { } args) { return null; }
