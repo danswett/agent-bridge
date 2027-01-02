@@ -344,8 +344,8 @@ public sealed class TypedSendMarksTests : IDisposable
     public async Task A_log_that_hangs_after_a_failed_write_does_not_stop_later_marks()
     {
         // Q43: the log hangs until the end, never by a bound of its own, so the old synchronous say fails this rather than passing slowly.
-        var release = new ManualResetEventSlim();
-        logging = release.Wait;
+        var (release, hanging) = (new ManualResetEventSlim(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        logging = () => { hanging.TrySetResult(); release.Wait(); };
         var writes = 0;
         var marks = Marks(writing: () => { if (Interlocked.Increment(ref writes) == 1) { throw new IOException("disk"); } });
         string? seen = null;
@@ -353,6 +353,7 @@ public sealed class TypedSendMarksTests : IDisposable
         try
         {
             await Sent(marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")))).InjectAsync(7, Keys()));
+            await hanging.Task.WaitAsync(Patience); // the first write failed and its log hangs before the next send
             // No clock advance: the second mark must be written, not timed out.
             await (marks.Over(new Typist(() => { seen = File.Exists(Mark) ? File.ReadAllText(Mark) : null; return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")); })).InjectAsync(9, Keys())).WaitAsync(Patience);
         }

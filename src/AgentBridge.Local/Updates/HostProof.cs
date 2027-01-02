@@ -91,7 +91,7 @@ public static partial class InstallStateFile
             if (ProofPath(root, host.Profile) is not { } path || Bytes(path, Limit, out _) is not { } bytes
                 || JsonSerializer.Deserialize<HostProof>(bytes, ProtocolJson.Options) is not { } read || !read.Names(host)) { return null; }
             return read with { Unresolved = [.. (read.Unresolved ?? []).OfType<string>().Take(HostProof.MostUnresolved)],
-                CutSends = [.. (read.CutSends ?? []).OfType<CutSend>().Take(HostProof.MostCutSends)] };
+                CutSends = read.CutSends is { } cut ? [.. cut.OfType<CutSend>().Take(HostProof.MostCutSends)] : null };
         }
         // A timestamp the converter cannot parse throws Format, Argument or InvalidOperation, not Json.
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or FormatException or ArgumentException
