@@ -75,24 +75,36 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
 
     // Only from a version folder of this installation (slots\<version>-<sha256>, which is all VersionRef.Valid admits: never
     // current\, never a path that leaves the root), never through a link anywhere on its path, and only while its payload
-    // passes a launch's own check, its files held until the host is seen gone (InstallStateFile.Pin).
-    public HostSeen? Start(string profile, VersionRef version)
+    // passes a launch's own check (InstallStateFile.Pin), its files held from here until the host started from them is seen gone.
+    public IDisposable? Pin(VersionRef version)
     {
-        if (!ProfileFolders.IsValidProfile(profile) || !version.Valid) { log($"supervisor: no host is started for '{profile}' from {version.Folder}: not a profile and version folder of this installation"); return null; }
-        var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
-        var exe = Path.Combine(folder, HostImage);
+        if (!version.Valid) { log($"supervisor: {version.Folder} is not pinned: not a version folder of this installation"); return null; }
+        var exe = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar), HostImage);
         try
         {
             SlotVerification.NoLinks(exe);
-            if (!File.Exists(exe)) { log($"supervisor: no host is started from {version.Folder}: its host is missing"); return null; }
+            if (!File.Exists(exe)) { log($"supervisor: {version.Folder} is not pinned: its host is missing"); return null; }
         }
-        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException) { log($"supervisor: no host is started from {version.Folder} ({e.Message})"); return null; }
-        if (InstallStateFile.Pin(root, version) is not { } lease) { log($"supervisor: no host is started from {version.Folder}: it no longer passes its verification"); return null; }
-        var info = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = folder };
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException) { log($"supervisor: {version.Folder} is not pinned ({e.Message})"); return null; }
+        if (InstallStateFile.Pin(root, version) is not { } lease) { log($"supervisor: {version.Folder} is not pinned: it no longer passes its verification"); return null; }
+        return lease;
+    }
+
+    // From a folder Pin holds, so its payload is not read again here; the lease is let go when no host starts.
+    public HostSeen? Start(string profile, VersionRef version, IDisposable pinned)
+    {
+        if (!ProfileFolders.IsValidProfile(profile) || !version.Valid)
+        {
+            pinned.Dispose();
+            log($"supervisor: no host is started for '{profile}' from {version.Folder}: not a profile and version folder of this installation");
+            return null;
+        }
+        var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
+        var info = new ProcessStartInfo(Path.Combine(folder, HostImage)) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = folder };
         foreach (var a in new[] { "serve", "--profile", profile }) { info.ArgumentList.Add(a); }
         HostEnvironment.Scrub(info.Environment);
-        if (machine.Start(info) is not { } started) { lease.Dispose(); return null; }
-        leases[started] = lease;
+        if (machine.Start(info) is not { } started) { pinned.Dispose(); return null; }
+        leases[started] = pinned;
         return new(profile, started.Pid, started.Started, version.Version, version.Folder);
     }
 
