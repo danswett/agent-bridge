@@ -142,14 +142,14 @@ public sealed class TypedSendMarksTests : IDisposable
         var done = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
         for (var i = 0; i < TypedSendMarks.Most + 4; i++) { await Sent(done.InjectAsync(9, Keys())); }
         var typing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var last = marks.Over(new Typist(() => { typing.SetResult(); return new TaskCompletionSource<InjectionResult>().Task; })).InjectAsync(7, Keys());
+        _ = marks.Over(new Typist(() => { typing.SetResult(); return new TaskCompletionSource<InjectionResult>().Task; })).InjectAsync(7, Keys());
         for (var spin = 0; !typing.Task.IsCompleted && spin < 300; spin++) { time.Advance(TypedSendMarks.WriteWithin); await Task.Delay(10); }
+        await typing.Task.WaitAsync(Patience); // Copilot on #10797: the last send is typing, or the test fails here
 
         release.Set();
         await Settled(marks);
 
         using (var file = JsonDocument.Parse(File.ReadAllBytes(Mark))) { Assert.Equal(7, Assert.Single(file.RootElement.GetProperty("sends").EnumerateArray()).GetProperty("pid").GetInt32()); }
-        Assert.False(last.IsCompleted);
     }
 
     // A send whose mark is late answers once the fake clock passes WriteWithin.
