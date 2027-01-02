@@ -338,7 +338,7 @@ public static class SlotLayout
     }
 
     // SlotPayloadRules.SafeRelative: '/'-separated segments, each one Safe.
-    static bool SafeRelative(string path) => path.Length > 0 && path.Split('/').All(Safe);
+    internal static bool SafeRelative(string path) => path.Length > 0 && path.Split('/').All(Safe);
 
     // LoadState and Recall parse from a stream, which skips a UTF-8 byte order mark; so does this.
     static ReadOnlyMemory<byte> WithoutBom(byte[] bytes) =>

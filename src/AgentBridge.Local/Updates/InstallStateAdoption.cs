@@ -82,49 +82,46 @@ public static partial class InstallStateFile
             .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)))];
     }
 
-    // #10783: a kept verification says the folder verified once, not that it still does. This checks the folder against
-    // it again, as the launcher's PinVerified does: every file it lists there, nothing else, each at its length and
-    // SHA-256. False when it does not match, or the verification is missing or cannot be used; null when the folder
-    // could not be read to tell (a file held open, say), which is no reason to drop anything.
+    // #10783: a kept verification says the folder verified once, not that it still does. This checks the folder again
+    // with a launch's own checks (SlotVerification, shared with SlotPointer.Recall and PinVerified), so it refuses exactly
+    // what a launch refuses (Q43 on #10800: a narrower copy let a Current the launcher refuses start again on every
+    // look). The record names no digest or manifest, so the kept target is bound by the folder it names. False when the
+    // folder, its package or its verification would be refused; null when they could not be read to tell (a file held
+    // open, say), which is no reason to drop anything.
     internal static bool? Reverify(string root, VersionRef version)
     {
         var folder = Path.Combine(root, version.Folder.Replace('/', Path.DirectorySeparatorChar));
+        var verifiedFile = folder + ".verified.json";
+        var held = new List<IDisposable>();
         try
         {
-            if (Bytes(folder + ".verified.json", 1 << 20, out _) is not { } bytes) { return false; }
-            var files = new Dictionary<string, (long Length, string Sha256)>(StringComparer.OrdinalIgnoreCase);
-            using (var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 }))
-            {
-                if (document.RootElement is not { ValueKind: JsonValueKind.Object } json || !json.TryGetProperty("Files", out var list)
-                    || list.ValueKind != JsonValueKind.Array) { return false; }
-                foreach (var f in list.EnumerateArray())
-                {
-                    if (f.ValueKind != JsonValueKind.Object || Text(f, "Name") is not { Length: > 0 } name || Text(f, "Sha256") is not { } sha
-                        || Number(f, "Length") is not { } length || length < 0 || name.Split('/').Any(s => s is "" or "." or ".." || s.Contains('\\') || s.Contains(':'))
-                        || !files.TryAdd(name.Replace('/', Path.DirectorySeparatorChar), (length, sha))) { return false; }
-                }
-            }
-            if (files.Count == 0 || Linked(folder) || !Directory.Exists(folder)) { return false; }
-            var matched = 0;
-            var pending = new Stack<string>([folder]);
-            while (pending.TryPop(out var directory))
-            {
-                foreach (var path in Directory.EnumerateFileSystemEntries(directory))
-                {
-                    if (Linked(path)) { return false; }
-                    if (Directory.Exists(path)) { pending.Push(path); continue; }
-                    if (!files.TryGetValue(Path.GetRelativePath(folder, path), out var expected)) { return false; }
-                    using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-                    if (file.Length != expected.Length || !Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)).Equals(expected.Sha256, StringComparison.OrdinalIgnoreCase)) { return false; }
-                    matched++;
-                }
-            }
-            return matched == files.Count;
+            SlotVerification.NoLinks(verifiedFile);
+            if (Bytes(verifiedFile, 1 << 20, out _) is not { } bytes
+                || JsonSerializer.Deserialize<KeptVerification>(new MemoryStream(bytes), KeptJson) is not { } kept
+                || !SlotVerification.Usable(kept.PackageLength, kept.Files, kept.Required)
+                || kept.Target is not { ValueKind: JsonValueKind.Object } target || !target.TryGetProperty("Slot", out var slot)
+                || slot.ValueKind != JsonValueKind.Object || Text(slot, "RelativePath")?.Replace('\\', '/') != version.Folder
+                || Text(target, "Package") is not { Length: > 0 } package) { return false; }
+            SlotVerification.NoLinks(folder);
+            if (!Directory.Exists(folder)) { return false; }
+            var packagePath = Path.Combine(root, package.Replace('/', Path.DirectorySeparatorChar));
+            SlotVerification.NoLinks(packagePath);
+            if (SlotVerification.Package(packagePath, kept.PackageLength, verifiedFile, held.Add) == SlotVerification.PackageSeen.Differs) { return false; }
+            SlotVerification.CheckFiles(folder, kept.Files, kept.Required, held.Add);
+            return true;
         }
-        catch (JsonException) { return false; }
+        catch (Exception e) when (e is JsonException or InvalidDataException) { return false; }
         catch (Exception e) when (Unreadable(e)) { return null; }
+        finally { held.ForEach(h => h.Dispose()); }
     }
 
+    // SlotPointer's Verified, read as Recall reads it, with the target left as it is written.
+    sealed record KeptVerification(JsonElement Target, long PackageLength, SlotVerification.VerifiedFile[] Files, string[] Required);
+    static readonly JsonSerializerOptions KeptJson = new()
+    {
+        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
+        RespectRequiredConstructorParameters = true,
+    };
     // The verification Reverify found no longer matching is dropped, so the next look sees the folder as not verified
     // and prepares it again. False when it could not be.
     internal static bool ForgetVerification(string root, VersionRef version)

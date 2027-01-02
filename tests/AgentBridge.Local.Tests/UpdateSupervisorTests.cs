@@ -93,17 +93,42 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(Broken, Assert.Single(machine.AliveNow).Version);
     }
 
-    // A folder with one file and the kept verification SlotPointer.Remember writes for it; `damaged` then changes the file.
-    void Payload(VersionRef version, bool damaged)
+    // A folder with one file, its package, and the kept verification SlotPointer.Remember writes for them; `damaged`
+    // then changes the file.
+    void Payload(VersionRef version, bool damaged, string required = "")
     {
         var folder = Path.Combine(root, version.Folder);
         Directory.CreateDirectory(Path.Combine(folder, "lib"));
+        Directory.CreateDirectory(Path.Combine(root, "packages"));
+        File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), "package");
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
         File.WriteAllText(folder + ".verified.json", $$"""
-            {"Target":{},"PackageLength":1,"Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],"Required":[]}
+            {"Target":{"Slot":{"RelativePath":"{{version.Folder}}"},"Package":"packages/p.nupkg"},"PackageLength":7,
+            "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],"Required":[{{required}}]}
             """);
         if (damaged) { File.WriteAllText(Path.Combine(folder, "lib", "host.dll"), "the hosT"); }
+    }
+
+    // Q43 on #10800: the re-check refuses exactly what a launch's PinVerified refuses, not only a file that differs.
+    [Theory]
+    [InlineData("a required path is missing")]
+    [InlineData("the package is not the length verified")]
+    [InlineData("a directory holds no expected file")]
+    public void A_current_a_launch_would_refuse_is_prepared_once_its_host_fails(string damage)
+    {
+        Payload(Works, damaged: false, required: damage.Contains("required") ? "\"lib/gone.dll\"" : "");
+        if (damage.Contains("package")) { File.WriteAllText(Path.Combine(root, "packages", "p.nupkg"), "package2"); }
+        if (damage.Contains("directory")) { Directory.CreateDirectory(Path.Combine(root, Works.Folder, "stray")); }
+        var machine = new FakeHostProcesses(new(Works));
+        InstallStateFile.Write(root, null, new(Works));
+        machine.ExitsAtStart.Add(Works.Version);
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], null)),
+            machine.Time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+
+        Assert.IsType<Step.Switch>(Look());
+        Assert.Equal(new Step.Prepare(Works), Look());
     }
 
     // #10783: the look trusts a kept verification, so a Current damaged after it was verified, with nothing to go back to,
