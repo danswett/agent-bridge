@@ -80,7 +80,6 @@ public sealed class SupervisorHostsTests : IDisposable
     {
         running.AddRange([Seen(10, Path.Combine(root, "current"), "serve"), Seen(20, Path.Combine(root, "current"), "serve") with { Image = null }]);
         elsewhere.Add(20);
-
         Assert.Equal([new HostSeen("default", 10, Ticks, null, "current")], Hosts().Running()!);
     }
 

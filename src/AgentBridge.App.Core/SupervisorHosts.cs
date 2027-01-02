@@ -115,14 +115,10 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
     internal static bool ElsewhereSession(int pid)
     {
         if (!OperatingSystem.IsWindows()) { return false; }
-        try
-        {
-            using var self = Process.GetCurrentProcess();
-            using var p = Process.GetProcessById(pid);
-            return p.SessionId != self.SessionId;
-        }
+        try { using var self = Process.GetCurrentProcess(); using var p = Process.GetProcessById(pid); return p.SessionId != self.SessionId; }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception) { return false; }
     }
+
     internal static bool? Runs(int pid, long started)
     {
         try

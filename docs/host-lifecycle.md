@@ -362,7 +362,6 @@ check. It sees this installation's serving hosts (not `mcp`, keeper or CLI runs 
 start (`HostStart`); one it cannot read whole, or a host in this Windows session whose image it cannot read, makes the
 list unknown, never empty (a host in another session is another user's, never this installation's). It reads a host's
 proof from `host.proof`, else from `host-proof.<profile>.json`, and either counts only from that exact process of that
-profile. It asks
-`host.handover` on a connection only after `host.proof` on that same connection has shown that the process on the pipe is
+profile. It asks `host.handover` on a connection only after `host.proof` on that same connection has shown that the process on the pipe is
 the host being asked; a host without the op, or that does not say it is leaving, is ended at 3 s as any other. A process
 it cannot look at counts as running, and it is ended only by its exact start. Nothing calls it yet.
