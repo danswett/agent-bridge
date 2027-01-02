@@ -347,13 +347,13 @@ another stop preparing, a headless turn for an update), and `HostSwitcher` ends 
 it answered. So `SupervisorHandOver` only leaves cleanly in that time:
 
 - **At the ask** it starts its own exit clock (2.5 s), then `PlannedStops.CloseForHandOverAsync` shuts the host to new
-  work for good: `DeliveryGate.CloseForGood` refuses deliveries, quiet leases and typing outside a delivery and revokes
+  work for good: `DeliveryGate.CloseForGood` refuses deliveries, session claims, quiet leases and typing outside a delivery and revokes
   an uncommitted quiet lease, restarts stop committing, the lane pump stops, and `HostInboxDelivery.Leaving` makes new
   inbox replies, answers and held first prompts busy. Nothing given back later reopens any of it.
 - **After the answer** (or 500 ms after the ask, if the answer is stuck on the pipe) it waits for the close: typing
-  already under way gets 1 s (the close's wait for the fence), and the close as a whole is waited for 2 s at most (in case
-  it hangs or fails). Then it stops as an update's `host.stop` does, whatever the close did: usage probes abandoned, the
-  hook intake left for the next host, keepers and consoles left running.
+  already under way gets 1 s (the close's wait for the fence), and the close as a whole is waited for until 1.5 s after the
+  ask, so the stop is always asked for a second before the exit. Then it stops as an update's `host.stop` does, whatever
+  the close did: usage probes abandoned, the hook intake left for the next host, keepers and consoles left running.
 - **At 2.5 s** it ends the process with exit code 0 (`TerminateProcess` on Windows), writing nothing first, so a stuck
   log or exit handler cannot keep it and the launcher does not read a crash.
 
