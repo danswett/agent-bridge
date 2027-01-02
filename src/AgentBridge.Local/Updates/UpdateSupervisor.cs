@@ -40,7 +40,11 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 Write(state!, Reconcile.Returned(state!));
                 break;
             case Step.StartHost start:
-                if (hosts.Start(start.Profile, start.Version) is null) { log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}"); }
+                if (hosts.Start(start.Profile, start.Version) is null)
+                {
+                    log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}");
+                    Recheck(start.Version, state!);
+                }
                 break;
             case Step.Switch to:
                 var switcher = Calls is { } calls ? new HostSwitcher(hosts, Write, time, log) { Poll = Poll, Calls = calls }
@@ -49,12 +53,39 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 var outcome = await switcher.RunAsync(to.Profile, state!, to.To, to.Old,
                     v => folders.Any(f => f.Verifies && Reconcile.SameFolder(f.Version.Folder, v.Folder)), ct).ConfigureAwait(false);
                 Measure(to.Profile, outcome.Measured);
+                // A host put back on current that failed its proof, and was counted: its payload may be why (#10783).
+                var now = time.GetUtcNow();
+                if (to.To == state!.Current && outcome.State.FailedProofsOf(to.To.Version, now) > state.FailedProofsOf(to.To.Version, now)) { Recheck(to.To, outcome.State); }
                 break;
             case Step.Nothing nothing:
                 log($"supervisor: {nothing.Why}");
                 break;
         }
         return step;
+    }
+
+    // The look trusts a kept verification; a current whose host failed is checked against it again, and a payload that no
+    // longer matches loses it, so the next look prepares the folder instead of starting it again (#10783). Once per
+    // counted failure: a start refused again under the same hold is not hashed again.
+    void Recheck(VersionRef current, InstallState counted)
+    {
+        var failure = counted.FailedProofs.FirstOrDefault(p => p.Version == current.Version);
+        if (failure is not null && InstallStateFile.Rechecked(root, current, failure)) { return; }
+        var verifies = InstallStateFile.Reverify(root, current);
+        // Marked only once nothing is left to do for this failure: a verification that could not be removed is tried again.
+        var done = verifies == true || verifies == false && InstallStateFile.ForgetVerification(root, current);
+        if (failure is not null && done) { InstallStateFile.MarkRechecked(root, current, failure); }
+        switch (verifies)
+        {
+            case false:
+                log(done
+                    ? $"supervisor: the folder of {current.Version} no longer matches its verification, which is removed so the folder is not started again"
+                    : $"supervisor: the folder of {current.Version} no longer matches its verification, which could not be removed; the next look tries again");
+                break;
+            case null:
+                log($"supervisor: the folder of {current.Version} could not be read to check it again");
+                break;
+        }
     }
 
     InstallState? Write(InstallState? expected, InstallState next)

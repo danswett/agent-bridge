@@ -1,6 +1,5 @@
 using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
-using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
@@ -18,7 +17,7 @@ public sealed class HaRunning : IAsyncDisposable
 
     public static HaRunning? Start(HostSettings settings, string folder, ISessionSource source, UsageMonitor? usage,
         Func<string?>? agentHaBridge, bool devBuild, string version, Action<string> log,
-        IHostUpdates? updates = null, SessionDrivers? drivers = null,
+        SessionDrivers? drivers = null,
         HaAuthGuard? auth = null, Func<AgentBridge.Host.Core.Load.ProcessLoadReport?>? load = null)
     {
         // Retired (#7684): the connector never starts, whatever config.json says; serve removes its section and token first (RetiredConnector).

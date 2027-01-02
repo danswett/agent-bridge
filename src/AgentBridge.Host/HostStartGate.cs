@@ -29,6 +29,9 @@ public sealed class HostStartGate(HostHandover handover, string profileFolder)
     // reaches it through the pipe.
     public void Serving() => serving.TrySetResult();
 
+    // Whether it has got that far (ProofReport, #8403): everything the host opens before it serves is open.
+    public bool IsServing => serving.Task.IsCompleted;
+
     // Tests only: told as the recorder asks to resume a session, before the hold, so a test can press
     // Stop with a resume provably under way (Engineering's 6690940551: left to the scheduler, a test
     // without the hold failed 6 runs in 30). Unset, the recorder gets the hold itself, as before.
