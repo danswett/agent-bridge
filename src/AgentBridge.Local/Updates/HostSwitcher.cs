@@ -29,17 +29,19 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // both deadlines (#9510, Q35). The tests make them on threads they count, so the fake clock waits for each to land.
     public Action<Action> Calls { get; init; } = call => ThreadPool.QueueUserWorkItem(_ => call());
 
-    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
+    // `verifies` is the observation's answer for a version folder: a fallback that failed verification is never started,
+    // and `to` itself, which was just run, is started again instead (#10777).
+    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, Func<VersionRef, bool> verifies, CancellationToken ct = default)
     {
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
-        var back = (trial ? state.Current : state.Previous) ?? to;
+        var back = (trial ? state.Current : state.Previous) is { } fallback && verifies(fallback) ? fallback : to;
 
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
         // could not take the failed-proof count would end and start its host on every look.
         // A host put back on current is named as owing its proof until it gives it, so a run cut short still leaves that said.
-        if (write(state, trial ? state.OnTrial(to) : state with { Unproven = profile }) is not { } recorded)
+        if (write(state, trial ? state.OnTrial(to) : state.Owing(profile)) is not { } recorded)
         { return Said(SwitchResult.Unfinished, state, $"the record could not be written, so nothing was done to {profile}'s host", null, false, null); }
 
         var forced = false;
@@ -56,13 +58,18 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             {
                 // Elapsed time, never the wall clock: a clock set back or forward must not move either deadline (#9510).
                 var asked = time.GetTimestamp();
-                using var asking = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var asking = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 // The clock runs from before the ask, and the host is watched while the ask is made: one that leaves while
                 // the ask still blocks is gone from then, not from when the ask returns (#9510).
                 _ = Off(() => AskAsync(old, asking.Token));
-                while (hosts.Alive(old.Pid, old.Started) && HandOver - time.GetElapsedTime(asked) is { } left && left > TimeSpan.Zero)
-                { await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false); }
-                asking.Cancel();
+                try
+                {
+                    while (hosts.Alive(old.Pid, old.Started) && HandOver - time.GetElapsedTime(asked) is { } left && left > TimeSpan.Zero)
+                    { await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false); }
+                }
+                // Cancel runs the ask's callbacks where it is called: one that blocks or throws would hold or end the switch
+                // at its deadline (#10777). So it is called off the sequence, and the source lives until it has returned.
+                finally { _ = Task.Run(() => { try { asking.Cancel(); } catch (Exception e) when (e is not OutOfMemoryException) { } finally { asking.Dispose(); } }); }
                 if (hosts.Alive(old.Pid, old.Started))
                 {
                     forced = true;
@@ -96,7 +103,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             var relay = proof.RelayConnected ? "" : "; the relay is not connected yet";
             var unresolved = proof.Unresolved.Count == 0 ? "" : $"; not re-attached: {string.Join(", ", proof.Unresolved)}";
             // One write: until it lands the machine is on the old version with a release on trial, after it on the new.
-            var proven = (trial ? recorded with { Current = to, Previous = state.Current, Pending = null } : recorded) with { Unproven = Reconcile.SameProfile(recorded.Unproven, profile) ? null : recorded.Unproven };
+            var proven = (trial ? recorded with { Current = to, Previous = state.Current, Pending = null } : recorded).Proved(profile);
             return write(recorded, proven) is { } committed
                 ? Said(SwitchResult.Switched, committed, (trial ? $"updated to {to.Version}" : $"{profile}'s host is on {to.Version}") + relay + unresolved, away, forced, proof)
                 : Said(SwitchResult.Unfinished, recorded, $"{to.Version} is serving but the record could not be written; the next look reads its proof again", away, forced, proof);

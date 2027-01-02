@@ -26,15 +26,22 @@ public sealed class InstallStateTests : IDisposable
     [Fact]
     public void A_record_written_is_read_back_the_same()
     {
-        var written = Written(null, new InstallState(V2, V1, V3).WithFailedProof("0.1.3", Now) with { Unproven = "work" });
+        var written = Written(null, new InstallState(V2, V1, V3).WithFailedProof("0.1.3", Now) with { Unproven = ["work", "home"] });
         var read = InstallStateFile.Read(root);
         Assert.Equal(StateRead.Ok, read.Read);
         Assert.Equal(written, read.State);
         Assert.Equal((V2, V1, V3, 1L), (read.State!.Current, read.State.Previous, read.State.Pending, read.State.Generation));
-        Assert.Equal((new FailedProof("0.1.3", 1, Now), "work"), (Assert.Single(read.State.FailedProofs), read.State.Unproven));
+        Assert.Equal((new FailedProof("0.1.3", 1, Now), "work,home"), (Assert.Single(read.State.FailedProofs), string.Join(",", read.State.Unproven!)));
         Assert.Empty(Directory.GetFiles(root, "*.tmp"));
     }
 
+    [Fact]
+    public void One_owed_proof_is_written_and_read_in_the_single_name_form_of_9510()
+    {
+        Written(null, new InstallState(V1) with { Unproven = ["work"] });
+        Assert.Equal("work", (string?)JsonNode.Parse(System.IO.File.ReadAllText(File("state.json")))!["Unproven"]);
+        Assert.Equal(["work"], InstallStateFile.Read(root).State!.Unproven!);
+    }
     [Fact]
     public void Members_this_release_does_not_know_are_ignored_on_read_and_kept_on_write()
     {

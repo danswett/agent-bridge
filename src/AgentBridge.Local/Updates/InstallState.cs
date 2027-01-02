@@ -73,10 +73,15 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
 // How often a release failed its proof on this machine, and when it last did. The time is what lets the fact expire.
 public sealed record FailedProof(string Version, int Count, DateTimeOffset LastAt);
 
-// Unproven names the profile whose host was (re)started on Current and has not yet proved itself (#9510): a repair cut
-// short leaves a host in Current's folder that nothing else would ever ask for its proof.
-public sealed record InstallState(VersionRef Current, VersionRef? Previous, VersionRef? Pending, long Generation, IReadOnlyList<FailedProof> FailedProofs, string? Unproven = null)
+// Unproven names each profile whose host was (re)started on Current and has not yet proved itself (#9510): a repair cut
+// short leaves a host in Current's folder that nothing else would ever ask for its proof. One name for the record let
+// one profile's repair clear another's debt (#10777), so each profile owes its own.
+public sealed record InstallState(VersionRef Current, VersionRef? Previous, VersionRef? Pending, long Generation, IReadOnlyList<FailedProof> FailedProofs, IReadOnlyList<string>? Unproven = null)
 {
+    public bool Owes(string profile) => (Unproven ?? []).Any(p => Reconcile.SameProfile(p, profile));
+    public InstallState Owing(string profile) => Owes(profile) ? this : this with { Unproven = [.. Unproven ?? [], profile] };
+    public InstallState Proved(string profile) => this with { Unproven = [.. (Unproven ?? []).Where(p => !Reconcile.SameProfile(p, profile))] };
+
     // A release that failed its proof this many times is not switched to again by itself...
     public const int FailedProofLimit = 3;
     // ...for this long after the last failure. Without the expiry the count is a "tried, give up" record: a good
@@ -115,7 +120,7 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
 
     // The list is compared by content: a write is refused when the record on disk is not the one the writer read.
     public bool Equals(InstallState? other) => other is not null && Current == other.Current && Previous == other.Previous
-        && Pending == other.Pending && Generation == other.Generation && FailedProofs.SequenceEqual(other.FailedProofs) && Unproven == other.Unproven;
+        && Pending == other.Pending && Generation == other.Generation && FailedProofs.SequenceEqual(other.FailedProofs) && (Unproven ?? []).SequenceEqual(other.Unproven ?? []);
     public override int GetHashCode() => HashCode.Combine(Current, Previous, Pending, Generation, FailedProofs.Count);
 }
 
@@ -144,7 +149,7 @@ public static partial class InstallStateFile
             if (!Reference(json, "Previous", out var previous)) { return Damaged("the record's previous version cannot be used"); }
             if (!Reference(json, "Pending", out var pending)) { return Damaged("the record's pending version cannot be used"); }
             if (Number(json, "Generation") is not { } generation || generation <= 0) { return Damaged("the record has no generation"); }
-            return new(StateRead.Ok, new(current, previous, pending, generation, FailedProofs(json), Text(json, "Unproven")), null);
+            return new(StateRead.Ok, new(current, previous, pending, generation, FailedProofs(json), Owed(json)), null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
             or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
@@ -187,6 +192,12 @@ public static partial class InstallStateFile
         }
         return [.. read];
     }
+
+    // The single name (#9510) or a list of them; anything else owes nothing.
+    static string[] Owed(JsonElement json) => !json.TryGetProperty("Unproven", out var member) ? []
+        : member.ValueKind == JsonValueKind.String ? [.. new[] { member.GetString()! }.Where(p => p.Length > 0)]
+        : member.ValueKind == JsonValueKind.Array ? [.. member.EnumerateArray().Where(p => p.ValueKind == JsonValueKind.String && p.GetString()!.Length > 0)
+            .Select(p => p.GetString()!).Distinct().Take(MostFailedProofs)] : [];
 
     // Tests swap the file between the path's look and the open.
     internal static readonly AsyncLocal<Action<string>?> BeforeOpen = new();
@@ -278,7 +289,8 @@ public static partial class InstallStateFile
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
             json["Pending"] = Node(written.Pending);
-            json["Unproven"] = written.Unproven;
+            // One name is written as the single name #9510 wrote, so a reader of that form still sees the one it knows.
+            json["Unproven"] = written.Unproven is not { Count: > 0 } owed ? null : owed.Count == 1 ? owed[0] : new JsonArray([.. owed.Select(p => (JsonNode?)p)]);
             json["Generation"] = written.Generation;
             json["FailedProofs"] = new JsonArray([.. written.FailedProofs.Select(p => (JsonNode)new JsonObject
                 { ["Version"] = p.Version, ["Count"] = p.Count, ["LastAt"] = p.LastAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture) })]);
