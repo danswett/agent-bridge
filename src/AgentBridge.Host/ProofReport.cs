@@ -93,6 +93,8 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             Task<(string Id, bool? Headless)[]>? reading = null;
             Task<IReadOnlyCollection<string>>? keeping = null;
             IReadOnlyCollection<string> back = [];
+            // Nothing is final before a keeper read's answer is in: an empty pass once went final on the look that began it.
+            var keepersIn = false;
             SessionStopSafetySnapshot? seen = null;
             Task? fresh = null;
             // last is what was last said; written is what the file holds. A write that fails is tried again at every look
@@ -135,8 +137,8 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 foreach (var gone in kinds.Keys.Except(ids).ToArray()) { kinds.Remove(gone); }
                 string[] unsure = [.. ids.Where(id => !kinds.ContainsKey(id))];
                 if (reading is null && unsure.Length > 0) { reading = Off(() => unsure.Select(id => (id, IsHeadless(id))).ToArray()); }
-                if (keeping is { IsCompleted: true }) { back = keeping.IsCompletedSuccessfully ? keeping.Result : back; keeping = null; }
                 keeping ??= Off(host.KeeperSessions);
+                if (keeping.IsCompleted) { if (keeping.IsCompletedSuccessfully) { (back, keepersIn) = (keeping.Result, true); } keeping = null; }
                 var awaited = ids.Where(id => kinds.GetValueOrDefault(id) && !back.Contains(id)).ToArray();
                 List<string> unresolved = [];
                 if (pass?.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
@@ -147,7 +149,7 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 if (unresolved.Count > HostProof.MostUnresolved)
                 { unresolved = [.. unresolved.Take(HostProof.MostUnresolved - 1), $"and {unresolved.Count - HostProof.MostUnresolved + 1} more"]; }
                 left = Within - time.GetElapsedTime(began);
-                var final = left <= TimeSpan.Zero || (pipe && pass is not null && awaited.Length == 0 && unsure.Length == 0);
+                var final = left <= TimeSpan.Zero || (pipe && pass is not null && keepersIn && awaited.Length == 0 && unsure.Length == 0);
                 var proof = new HostProof(host.Version, current.Folder, host.Profile, current.Pid, current.Started, time.GetUtcNow(), final, pipe, serving,
                     pass is not null, host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved);
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
@@ -169,7 +171,9 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                     if (host.Root is not null && written != last) { log("proof: the final report beside the record could not be written; the pipe still answers it"); }
                     return;
                 }
-                await DelayAsync(Poll, stopping).ConfigureAwait(false);
+                // No wait runs past the budget, so the final report is said at 20 s however long the look took.
+                left = Within - time.GetElapsedTime(began);
+                await DelayAsync(left < Poll ? left : Poll, stopping).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
