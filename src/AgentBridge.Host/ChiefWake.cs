@@ -1,4 +1,6 @@
+using System.Text;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Store;
 
 namespace AgentBridge.Host;
 
@@ -50,7 +52,7 @@ internal sealed class ChiefWake(TimeProvider time, Action<string>? log = null)
         return true;
     }
 
-    // The last wake sent to that session and not yet let go, if any (read by the stuck-turn cancel).
+    // The last wake sent to that session and not yet let go, if any.
     internal Guid? Outstanding(string session) { lock (sent) { return sent.TryGetValue(session, out var s) ? s.Request : null; } }
 
     bool Unread(string to, Guid request)
@@ -70,6 +72,13 @@ internal sealed class ChiefWake(TimeProvider time, Action<string>? log = null)
         if (inbox is null) { return null; }
         return inbox() is { IsTerminal: false, State: ReceiptState.Queued or ReceiptState.ProviderAdmitted };
     }
+    // #10771: every wake still queued in a session's inbox, whatever the seat or this class's coalescing memory did since (and across a
+    // restart): host mail (sender agent-bridge-host) whose words are a wake's. Read by the stuck-turn cancel, which never counts them.
+    internal const string Sender = "agent-bridge-host";
+    internal static int WakesHeld(InboxStore store, string session) =>
+        store.Waiting(session).Count(w => w.Verb == Verb.Append && store.Load(w.Op) is { Origin: { Kind: OriginKind.Agent, Session: Sender } } e
+            && e.Fields.ContentType == "text/plain" && Encoding.UTF8.GetString(e.Fields.Payload.Span) is var text
+            && text.StartsWith("WAKE ", StringComparison.Ordinal) && text.Contains(" PT (host chiefWake every ", StringComparison.Ordinal));
     internal static string Text(DateTimeOffset now, int minutes) =>
         $"WAKE {Pacific(now):HH\\:mm} PT (host chiefWake every {minutes} min): check releases, open PRs, reviewers, host health; update the owner.";
 

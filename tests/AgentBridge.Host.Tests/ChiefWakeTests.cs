@@ -1,5 +1,6 @@
 using AgentBridge.Host;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -171,14 +172,22 @@ public sealed class ChiefWakeTests : IDisposable
         Assert.Single(log, l => l.Contains("agents.chiefWake", StringComparison.Ordinal));
     }
 
-    // #10771: the Chief's quiet open turn with only a wake held behind it is not stuck; ordinary mail held there still is.
-    [Fact]
-    public async Task A_wake_alone_never_makes_the_chiefs_quiet_open_turn_cancellable()
+    // #10771: no wake held behind the Chief's quiet open turn makes it stuck-turn cancellable, however many are held (one left unread past
+    // its interval and another sent, 15/30/45/55) and wherever the seat has gone since; ordinary mail held there still does.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task No_held_wake_makes_the_chiefs_quiet_open_turn_cancellable()
     {
+        using var inbox = new HostInbox(Path.Combine(folder, "inbox"), () => "acct", () => time.GetUtcNow());
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.SetOwner(Chief, AgentBridge.Inbox.Store.InputOwner.Legacy, AgentBridge.Inbox.Store.InputOwner.Inbox));
+        using var delivery = new HostInboxDelivery(inbox, () => "acct", () => null, (_, _) => Task.FromResult(true), () => time.GetUtcNow(), log.Add);
+        Task<AgentBridge.Protocol.ReplyResult> Mail(string from, string text) => delivery.ReplyAsync(new()
+            { Id = Chief, Request = Guid.NewGuid().ToString(), Text = text, Sender = new AgentBridge.Protocol.DeliverySender(from) }, null, default);
         Seat(Chief);
         var wake = Wake();
-        await Pass(wake, 15);
-        var ordinary = 0;
+        wake.Send = async (to, request, text) => (await delivery.ReplyAsync(new()
+            { Id = to, Request = request.ToString(), Text = text, Sender = new AgentBridge.Protocol.DeliverySender(ChiefWake.Sender) }, null, default)).Outcome == AgentBridge.Protocol.AnswerOutcome.Queued;
+        wake.Pending = (_, request) => ChiefWake.HostMailPending(true, () => store.Outcome(request)?.Receipt, () => null);
         var epoch = Guid.NewGuid();
         var since = time.GetUtcNow();
         var row = new AgentBridge.Protocol.Session
@@ -187,18 +196,29 @@ public sealed class ChiefWakeTests : IDisposable
         };
         var cancels = 0;
         var stuck = new StuckTurnCancelService(() => [(row, true)], _ => true,
-            (_, _) => new AgentBridge.Inbox.Keeper.KeeperTurn("t1", since, sent.Count(s => !read.Contains(s.Request)) + ordinary, 0, epoch), () => true,
+            (session, _) => new AgentBridge.Inbox.Keeper.KeeperTurn("t1", since, store.Waiting(session).Count, 0, epoch), () => true,
             (_, _, _, _, _) => { cancels++; return new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Queued); }, time, log.Add)
         {
-            HostWakesHeld = session => wake.Outstanding(session) is { } w && !read.Contains(w) ? 1 : 0,
+            HostWakesHeld = session => ChiefWake.WakesHeld(store, session),
         };
+        await Pass(wake, 15);
         stuck.Pass();
-        time.Advance(StuckTurnCancelService.Hold + TimeSpan.FromMinutes(1));
+        await Pass(wake, 15);
+        await Pass(wake, 15);
+        Assert.Equal(2, store.Waiting(Chief).Count);
+        stuck.Pass();
+        time.Advance(TimeSpan.FromMinutes(10));
+        stuck.Pass();
+        Seat(Next);
+        await Pass(wake, 15);
         stuck.Pass();
         Assert.Equal(0, cancels);
-        ordinary = 1;
+        // A compaction alert is host mail too, but not a wake: it still counts.
+        var alert = await Mail(ChiefWake.Sender, "agent-bridge-host: session x reached 15 compactions (the cap is 15); relaunch it.");
+        Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Queued, 3), (alert.Outcome, store.Waiting(Chief).Count));
+        // Its hold starts when it is held (a wake-only backlog is not watched).
         stuck.Pass();
-        time.Advance(StuckTurnCancelService.Hold + TimeSpan.FromMinutes(1));
+        time.Advance(StuckTurnCancelService.Hold);
         stuck.Pass();
         Assert.Equal(1, cancels);
     }

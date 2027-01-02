@@ -925,7 +925,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // Each attempt is a new request: the lane keeps a refusal under its request id and answers a retry of it with the same refusal.
     compactionCap.AlertRoles = () => HostSettings.Load(identity.Folder).Settings.Agents.CompactionCapAlert;
     compactionCap.Seats = role => [.. source.Snapshot().Where(s => s.Status != SessionStatus.Ending && launcher.LaunchRole(s.Id) == role).Select(s => s.Id)];
-    var hostSender = new DeliverySender("agent-bridge-host");
+    var hostSender = new DeliverySender(ChiefWake.Sender);
     async Task<bool> HostMailAsync(string to, Guid request, string text)
     {
         if (Owned(to))
@@ -1264,13 +1264,10 @@ async Task<int> ServeAsync(HostHandover handover)
         Send = HostMailAsync,
         Pending = HostMailPending,
     };
-    // #10771: a Chief wake still queued in the inbox is held behind the turn, but never makes it stuck.
+    // #10771: the Chief wakes still queued in a session's inbox are held behind its turn, but never make it stuck.
     stuckTurns.HostWakesHeld = session =>
     {
-        try
-        {
-            return chiefWake.Outstanding(session) is { } wake && hostInbox.OrCreate()?.Outcome(wake)?.Receipt.State == AgentBridge.Inbox.Contract.ReceiptState.Queued ? 1 : 0;
-        }
+        try { return hostInbox.OrCreate() is { } store ? ChiefWake.WakesHeld(store, session) : 0; }
         catch (Exception e) when (e is not OutOfMemoryException) { return 0; }
     };
     _ = chiefWake.RunAsync(stop.Token);
