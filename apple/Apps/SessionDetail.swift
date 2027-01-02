@@ -50,6 +50,10 @@ struct SessionDetail: View {
                 Section("Sent by an agent") {
                     DisclosureGroup(prompt.label) { Text(prompt.text) }
                 }
+            } else if let prompt = SessionPresentation.automaticPrompt(session: session) {
+                Section("Sent automatically") {
+                    DisclosureGroup(prompt.label) { Text(prompt.text) }
+                }
             } else if let message = session.activity?["userMessage"]?.string, !message.isEmpty {
                 Section("You") { Text(message) }
             }

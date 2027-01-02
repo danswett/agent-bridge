@@ -21,6 +21,32 @@ public enum SessionPresentation {
         return AgentPrompt(label: sender.isEmpty ? "Show prompt" : "From: \(sender)", text: body)
     }
 
+    /// A prompt the host sent for a schedule, a notification or another automatic source;
+    /// nil for the person's own prompt and for an agent's (agentPrompt).
+    public static func automaticPrompt(session: BridgeSession) -> AgentPrompt? {
+        guard let text = session.activity?["userMessage"]?.string, !text.isEmpty else { return nil }
+        let from = switch session.activity?["kind"]?.string {
+        case "notification": "notification"
+        case "scheduled": "schedule"
+        default: session.activity?["userMessageFrom"]?.string ?? "person"
+        }
+        switch from {
+        case "schedule":
+            let name = BridgeDelegateLabel.clean(session.activity?["userMessageLabel"]?.string, maximum: BridgeDelegateLabel.maximumLength)
+                .replacingOccurrences(of: "·", with: "-")
+            guard !name.isEmpty else { return AgentPrompt(label: "Scheduled", text: text) }
+            let shown = name.allSatisfy { $0.isASCII && $0.isNumber } ? "#\(name)"
+                : "“\(name.replacingOccurrences(of: "“", with: "'").replacingOccurrences(of: "”", with: "'"))”"
+            return AgentPrompt(label: "Scheduled · \(shown)", text: text)
+        case "notification":
+            return AgentPrompt(label: "Notification", text: text)
+        case "person", "agent":
+            return nil
+        default:
+            return AgentPrompt(label: "Automatic prompt", text: text)
+        }
+    }
+
     public static func backgroundSummary(session: BridgeSession) -> String? {
         var parts: [String] = []
         if session.backgroundAgents > 0 {
