@@ -360,8 +360,8 @@ which hosts it sees. It starts `agent-bridge-host serve --profile <p>` itself, o
 installation (`slots\<version>-<sha256>`, never `current\`, never through a link anywhere on its path, and only while its
 payload passes a launch's check, `InstallStateFile.Pin`, whose files the supervisor holds until it sees that host gone), with no launcher job and no stop-marker
 check. It sees this installation's serving hosts (not `mcp`, keeper or CLI runs of the same image), each by pid and exact
-start (`HostStart`); one it cannot read whole, or a host in this Windows session whose image it cannot read, makes the
-list unknown, never empty (a host in another session is another user's, never this installation's, and is skipped). It reads a host's
+start (`HostStart`); one it cannot read whole, or a host whose image it cannot read unless provably another user's
+(`ProcessOwnership`: the same user's host in another session is read and listed), makes the list unknown. It reads a host's
 proof from `host.proof`, else from `host-proof.<profile>.json`, and either counts only from that exact process of that
 profile. It asks `host.handover` on a connection only after `host.proof` on that same connection has shown that the process on the pipe is
 the host being asked; a host without the op, or that does not say it is leaving, is ended at 3 s as any other. A process

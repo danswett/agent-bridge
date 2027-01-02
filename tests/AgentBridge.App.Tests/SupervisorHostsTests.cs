@@ -24,7 +24,7 @@ public sealed class SupervisorHostsTests : IDisposable
     readonly HostSeen host;
     readonly List<NativeHostProcesses.Observed> running = [];
     readonly List<ProcessStartInfo> started = [];
-    readonly HashSet<int> elsewhere = [];
+    readonly HashSet<int> others = [];
     Pipe? pipe;
 
     public SupervisorHostsTests() => host = new("work", 42, Ticks, v2.Version, v2.Folder);
@@ -35,7 +35,7 @@ public sealed class SupervisorHostsTests : IDisposable
     }
 
     SupervisorHosts Hosts(string? at = null) => new(at ?? root, new(() => running, (_, _) => true, (_, _) => true, info => { started.Add(info); return (42, Ticks); },
-        (_, _) => pipe is { } p ? Task.FromResult<IClientChannel>(p) : throw new HostNotRunningException("no host"), elsewhere.Contains), _ => { });
+        (_, _) => pipe is { } p ? Task.FromResult<IClientChannel>(p) : throw new HostNotRunningException("no host"), others.Contains), _ => { });
 
     static HostProof Proof(int pid, long start, string profile) =>
         new("1.2.0", $"slots/1.2.0-{Sha}", profile, pid, start, At, true, true, true, true, RelayState.Connected, 0, 0, []);
@@ -84,16 +84,18 @@ public sealed class SupervisorHostsTests : IDisposable
         Assert.Null(Hosts().Running());
     }
 
-    // An installation is one user's (LocalAppData): a host in another Windows session is not this one's, read or not.
+    // An installation is one user's (LocalAppData): only a host provably another user's (ProcessOwnership) is not this one's.
+    // The same user's host in another session (RDP beside the console) shares this profile's pipe, and is read and listed.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void A_host_in_another_session_is_not_this_installations(bool imageRead)
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void Only_a_host_provably_another_users_is_left_out(bool imageRead, bool anotherUsers)
     {
         var other = Seen(20, Path.Combine(root, "current"), "serve --profile work");
         running.AddRange([Seen(10, Path.Combine(root, "current"), "serve"), imageRead ? other : other with { Image = null }]);
-        elsewhere.Add(20);
-        Assert.Equal([new HostSeen("default", 10, Ticks, null, "current")], Hosts().Running()!);
+        if (anotherUsers) { others.Add(20); }
+        Assert.Equal(imageRead ? 2 : anotherUsers ? 1 : null, Hosts().Running()?.Count);
     }
 
     [Fact]

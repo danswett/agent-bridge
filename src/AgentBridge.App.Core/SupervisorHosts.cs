@@ -20,10 +20,10 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
 {
     // The operating system, apart, so each guard here is tested without a process. Runs: true for that exact process,
     // false when it has gone (or the pid is another's), null when it cannot be looked at. Kill: true once that exact
-    // process is gone. Start: the started process, or null. ElsewhereSession: true only when that process provably runs in
-    // another Windows session than this one, so another user's (an installation is one user's, under LocalAppData).
+    // process is gone. Start: the started process, or null. AnotherUsers: true only when that process is provably another
+    // user's (ProcessOwnership), so never this installation's (one user's, under LocalAppData).
     public sealed record Machine(Func<IEnumerable<NativeHostProcesses.Observed>> Running, Func<int, long, bool?> Runs, Func<int, long, bool> Kill,
-        Func<ProcessStartInfo, (int Pid, long Started)?> Start, Func<string, CancellationToken, Task<IClientChannel>> Connect, Func<int, bool> ElsewhereSession);
+        Func<ProcessStartInfo, (int Pid, long Started)?> Start, Func<string, CancellationToken, Task<IClientChannel>> Connect, Func<int, bool> AnotherUsers);
 
     // host.handover is not on main yet (#10796): its name and answer ({ "leaving": true, "withinMs": int }) are taken from
     // that PR's local-pipe.md row. Once it lands this is HostUpdateOps.HandOver.
@@ -34,12 +34,12 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
     readonly System.Collections.Concurrent.ConcurrentDictionary<(int, long), IDisposable> leases = new();
 
     public static SupervisorHosts ForThisMachine(string root, Action<string> log) => new(root, new(NativeHostProcesses.Running, Runs, Kill, Launch,
-        async (profile, ct) => await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(ProfileFolders.DefaultRoot, profile)), PipeWait, ct), ElsewhereSession), log);
+        async (profile, ct) => await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(ProfileFolders.DefaultRoot, profile)), PipeWait, ct), pid => OperatingSystem.IsWindows() && ProcessOwnership.AnotherUsers(pid)), log);
 
     // This installation's serving hosts (serve, from current\ or a slot), as the look's observation names them. Helpers
     // running the host's image (mcp, keepers, CLI verbs) and other installations' hosts are not among them. Null when a
-    // host of this installation, or a host in this Windows session whose image cannot be read (which may be one), cannot be
-    // read whole: not knowing is not "no host", which would start a second one. One in another session is another user's.
+    // host of this installation, or a host whose image cannot be read and is not provably another user's (which may be one),
+    // cannot be read whole: not knowing is not "no host", which would start a second one.
     public IReadOnlyList<HostSeen>? Running()
     {
         // Only leases taken before the list was read: a host started while it is read may not be in it yet.
@@ -47,8 +47,7 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
         var hosts = new List<HostSeen>();
         foreach (var p in machine.Running())
         {
-            if (machine.ElsewhereSession(p.Pid)) { continue; }
-            if (p.Image is not { } image || !Path.IsPathFullyQualified(image)) { return null; }
+            if (p.Image is not { } image || !Path.IsPathFullyQualified(image)) { if (machine.AnotherUsers(p.Pid)) { continue; } return null; }
             if (!Named(image, HostImage) || UpdateOwner.RootOf(Path.GetDirectoryName(image)!) is not { } of || !Same(of, root)) { continue; }
             if (NativeHostProcesses.Verb(p.CommandLine) is { } verb && verb != "serve") { continue; }
             if (p.StartedAt is not { } at || PackageProcesses.Profile(p.CommandLine, "host", out _) is not { } profile) { return null; }
@@ -127,15 +126,6 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
         var said = await channel.CallAsync<HostProof>(HostUpdateOps.Proof, null, PipeWait, ct).ConfigureAwait(false);
         return said.Names(host) && Reconcile.SameProfile(said.Profile, host.Profile)
             ? said with { Unresolved = [.. (said.Unresolved ?? []).OfType<string>().Take(HostProof.MostUnresolved)] } : null;
-    }
-
-    // Process.SessionId is readable for any process on Windows (ProcessIdToSessionId). Off Windows it is a terminal
-    // session, not a user's, so nothing is provably elsewhere and an unreadable host stays unknown.
-    internal static bool ElsewhereSession(int pid)
-    {
-        if (!OperatingSystem.IsWindows()) { return false; }
-        try { using var self = Process.GetCurrentProcess(); using var p = Process.GetProcessById(pid); return p.SessionId != self.SessionId; }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception) { return false; }
     }
 
     internal static bool? Runs(int pid, long started)
