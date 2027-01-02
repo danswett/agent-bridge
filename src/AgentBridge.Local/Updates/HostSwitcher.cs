@@ -45,7 +45,8 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var resumed = old is not null && Reconcile.SameFolder(old.Folder, to.Folder) && hosts.Alive(old.Pid, old.Started);
 
         // Checked and held before anything else: a folder that no longer verifies is never switched to, the record is left
-        // as it was, and the check never runs while no host serves (#10811). It is reported as Reconcile reports such a
+        // as it was, and the new version's check never runs while no host serves (#10811; the rollback below still pins
+        // the previous version after a failed proof, while none does). It is reported as Reconcile reports such a
         // folder, and not counted: no host of it ran. The pin changes nothing a host or the record holds.
         IDisposable? pinned = null;
         if (!resumed && (pinned = hosts.Pin(to)) is null)

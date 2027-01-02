@@ -18,8 +18,9 @@ public interface IHostProcesses
     bool End(int pid, long started);
 
     // Checks the version's folder as a launch does and holds its files unchanged until the lease is disposed; null when it
-    // does not pass. HostSwitcher takes it before the old host is asked to leave: the check reads every payload file, and
-    // made in Start it ran while no host served, outside the proof's 20 s (#10811; #8397 R6, verify before switching).
+    // does not pass. HostSwitcher takes the new version's before the old host is asked to leave: the check reads every
+    // payload file, and made in Start it ran while no host served, outside the proof's 20 s (#10811; #8397 R6, verify
+    // before switching). Only the rollback after a failed proof still pins the previous version while no host serves.
     IDisposable? Pin(VersionRef version);
 
     // Starts the profile's host from the version's folder, held by its Pin; null when it could not be started. The lease is
