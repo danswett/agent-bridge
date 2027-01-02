@@ -27,6 +27,8 @@ public sealed class HandOverCloseTests
 
         Assert.Null(gate.TryEnterDelivery());
         Assert.False(gate.TryTypeNow());
+        // Copilot on #10794: a keeper refresh claims its session with no delivery admission, then suspends and ends the keeper.
+        Assert.False(gate.TryClaim("s1", Guid.NewGuid()));
         Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(5), out _));
         Assert.True(planned.RestartToken().IsCancellationRequested);
         Assert.False(planned.TryCommitRestart(CancellationToken.None, () => { }));
