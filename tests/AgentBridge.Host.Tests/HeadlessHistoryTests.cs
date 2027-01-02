@@ -178,7 +178,8 @@ public sealed class HeadlessHistoryTests
         kept = new() { Turns = [Turn(Reply("r1", "same"))] };
         Assert.Equal(parts[0].Id, (await Read()).Single().Id);
         kept = new() { Turns = [Turn(Reply("r1", "same"), tool, Reply("r3", "same"), Reply("r4", "?"))] };
-        Assert.Equal(["r1", "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
+        // More replies than activity's: only one of a main reply's exact words is named, and a reply not found is passed over (#10793 review).
+        Assert.Equal([activity.ReplyIds![0]!, "c1", "r3", "r4"], (await Read()).Select(p => p.Id));
     }
 
     // #10386: a steer (an inbox delivery) the runtime took mid-turn starts activity's next turn, so the page names the keeper's steer turn
@@ -333,6 +334,23 @@ public sealed class HeadlessHistoryTests
         Assert.Equal(["Done.", "Done."], parts.Select(p => p.Text));
         Assert.Single(parts, p => p.Id == "main");
         Assert.Equal(2, parts.Select(p => p.Id).Distinct().Count());
+    }
+
+    // #10793 review: a completed main reply over the keeper's limit holds only its end there; it and a later short one are still named.
+    [Fact]
+    public async Task A_main_reply_over_the_keepers_limit_and_a_later_one_are_both_named()
+    {
+        var longer = string.Concat(Enumerable.Repeat("long words ", 2000)) + "end.";
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 104, "own", Copilot.Assistant(longer, 2, tools: ["a"]), Copilot.Assistant("Delegate said.", 3, agentId: "sub"),
+            Copilot.Assistant("Short.", 4));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var activity = source.Get(Headless)!.Activity;
+        var kept = Limits.KeepEnd(longer, HistoryLimits.Response).Text!;
+        var parts = SessionService.Live(new HistoryResult { Turns = [Kept(kept, "Delegate said.", "Short.")] }, activity)
+            .Turns![0].Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => (p.Id, p.Text)).ToList();
+        Assert.Equal([(activity.ReplyIds![0]!, kept), ("r1", "Delegate said."), (activity.ResponseId!, "Short.")], parts);
     }
 
     // Q35 R2 (#10719): a turn the live reply outgrows is cut, and the page says it is partial.

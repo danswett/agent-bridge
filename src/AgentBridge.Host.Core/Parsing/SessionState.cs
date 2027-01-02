@@ -37,9 +37,10 @@ internal sealed class SessionState
     // which neither id names: the two have one place, unnamed (Q35, #10719).
     public bool ToolsSince;
     // Each place in ReplyIds' reply, as its whole words' length and SHA-256 (null for a place the keeper joins): a keeper turn can also hold a
-    // delegate's words, which the host then tells from the main agent's by these (S59; whole words, never an ending, Q42 on #10793).
+    // delegate's words, which the host then tells from the main agent's by these (S59; whole words, never an ending, Q42 on #10793). Both
+    // sides are the words as the keeper keeps a completed reply: its end, within HistoryLimits.Response (KeeperTranscript.Finish).
     public IReadOnlyList<string?>? ReplyPrints;
-    public static string? PrintOf(string? text) => text?.ReplaceLineEndings("\n").Trim() is { Length: > 0 } t
+    public static string? PrintOf(string? text) => Limits.KeepEnd(text, HistoryLimits.Response).Text?.ReplaceLineEndings("\n").Trim() is { Length: > 0 } t
         ? $"{t.Length}:{Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(t)))}" : null;
     public void Replied(string? text = null)
     {

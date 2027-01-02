@@ -700,16 +700,21 @@ public sealed partial class SessionService
 
         // Which of the main agent's replies each keeper reply is (-1: none), or null when that is not known. By place; but a keeper turn can
         // also hold a delegate's words, as the runtime streams them as the session's (S59): then, in order, only a reply of exactly the main
-        // agent's whole words (its length and SHA-256), never one that merely ends as it does (Q42 on #10793). A place the keeper joined,
-        // which keeps the keeper's name anyway, is not looked for; every other must be found.
+        // agent's words as the keeper keeps them (their length and SHA-256), never one that merely ends as they do (Q42 on #10793). A place
+        // the keeper joined keeps the keeper's name anyway, so it is not looked for; one not found (the keeper cut the turn to its budget) is
+        // passed over, and the later ones are still found (#10793 review).
         static int[]? Places(List<HistoryPart> replies, IReadOnlyList<string?> ids, IReadOnlyList<string?>? prints)
         {
             if (replies.Count <= ids.Count) { return [.. Enumerable.Range(0, replies.Count)]; }
             if (prints is null || prints.Count != ids.Count) { return null; }
-            var wanted = Enumerable.Range(0, ids.Count).Where(i => prints[i] is not null).ToList();
-            var k = 0;
-            var places = replies.Select(p => k < wanted.Count && AgentBridge.Host.Core.Parsing.SessionState.PrintOf(p.Text) == prints[wanted[k]] ? wanted[k++] : -1).ToArray();
-            return k == wanted.Count ? places : null;
+            var (k, places) = (0, new int[replies.Count]);
+            for (var n = 0; n < replies.Count; n++)
+            {
+                var print = AgentBridge.Host.Core.Parsing.SessionState.PrintOf(replies[n].Text);
+                var i = print is null ? -1 : Enumerable.Range(k, ids.Count - k).FirstOrDefault(j => prints[j] == print, -1);
+                (places[n], k) = (i, i >= 0 ? i + 1 : k);
+            }
+            return places;
         }
     }
 
