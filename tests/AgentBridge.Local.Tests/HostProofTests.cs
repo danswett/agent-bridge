@@ -103,6 +103,18 @@ public sealed class HostProofTests : IDisposable
         Assert.False(InstallStateFile.WriteProof(Path.Combine(root, "gone"), Said()));
     }
 
+    // Best effort both ways: a root that is no path at all is "not written" and "no proof", never an exception.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("bad\0root")]
+    public void A_root_that_is_no_path_is_no_proof_and_never_an_exception(string? bad)
+    {
+        Assert.False(InstallStateFile.WriteProof(bad!, Said()));
+        Assert.Null(InstallStateFile.ReadProof(bad!, Seen()));
+        Assert.Empty(Directory.GetFileSystemEntries(root));
+    }
+
     [Fact]
     public void The_report_cannot_grow_past_its_bound_or_be_written_outside_the_installation()
     {
