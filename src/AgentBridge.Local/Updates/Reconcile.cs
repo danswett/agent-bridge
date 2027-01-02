@@ -86,7 +86,11 @@ public static class Reconcile
             if (host is not null && SameFolder(host.Folder, current.Folder))
             {
                 // Its folder is right, but a switch that started it stopped before its proof: that proof is still owed.
-                if (SameProfile(state.Unproven, profile) && HeldUntil(seen, state, current) is null) { return new Step.Switch(profile, current, host); }
+                if (!state.Owes(profile)) { continue; }
+                if (HeldUntil(seen, state, current) is not { } owedAt) { return new Step.Switch(profile, current, host); }
+                // Held with nothing to go back to: it runs, but it is not said to be up to date (#10777).
+                left ??= new($"{profile}'s host runs {current.Version} but has not proved itself, and {current.Version} failed its proof "
+                    + $"{InstallState.FailedProofLimit} times here with no previous version to return to; its proof is read again after {owedAt:u}", owedAt);
                 continue;
             }
             // A held current with nothing to go back to is still the only version there is: a missing host is

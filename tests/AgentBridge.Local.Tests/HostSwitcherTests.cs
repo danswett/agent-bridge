@@ -14,7 +14,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
     static Func<TimeSpan, Task<Proof?>> After(TimeSpan delay, Proof? proof = null) =>
         ran => Task.FromResult(ran >= delay ? proof ?? FakeHostProcesses.Serving : null);
 
-    SwitchOutcome Switch(HostSeen? old, VersionRef? to = null) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, to ?? X, old));
+    SwitchOutcome Switch(HostSeen? old, VersionRef? to = null) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, to ?? X, old, machine.Verifies));
 
     [Fact]
     public void An_old_host_that_leaves_when_asked_is_not_ended_and_the_new_one_is_started_the_moment_it_is_gone()
@@ -163,7 +163,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         try
         {
             // Off the test thread: a switch that makes the call itself would not even hand back its task.
-            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old)));
+            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Verifies)));
             Assert.Equal(HostSwitcher.HandOver, machine.At($"end {old.Pid}"));
             Assert.Equal(held == "the ask" ? SwitchResult.Switched : SwitchResult.Returned, outcome.Result);
             if (held == "the read") { Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.At("start 0.1.4")); }
@@ -262,7 +262,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         machine.ProofOf["0.1.5"] = After(0.7 * Second);
         try
         {
-            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old)));
+            var outcome = machine.Pump(Task.Run(() => machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Verifies)));
             Assert.Equal(0.4 * Second, machine.At("start 0.1.5"));
             Assert.Equal((SwitchResult.Switched, false, (TimeSpan?)(0.7 * Second)), (outcome.Result, outcome.EndedByForce, outcome.HostAway));
         }
@@ -285,5 +285,72 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal(HostSwitcher.HandOver, machine.At($"end {old.Pid}"));
         Assert.Equal(HostSwitcher.HandOver + HostSwitcher.ProofWithin, machine.At("start 0.1.4"));
         Assert.Equal((SwitchResult.Returned, (TimeSpan?)HostSwitcher.ProofWithin), (outcome.Result, outcome.HostAway));
+    }
+
+    [Fact]
+    public void A_failed_repair_never_falls_back_to_a_previous_version_that_fails_verification()
+    {
+        machine.Record = new InstallState(X, N, null, 1, []);
+        machine.FailsVerification.Add("0.1.4");
+        var old = machine.Run(P, N);
+        machine.ProofOf["0.1.5"] = _ => Task.FromResult<Proof?>(null);
+        Assert.Equal(new Step.Switch(P, X, old), Reconcile.Next(machine.Seen(P, null, N, X)));
+
+        Switch(old);
+
+        Assert.DoesNotContain("start 0.1.4", machine.Effects);
+        Assert.Equal(2, machine.Effects.Count(e => e == "start 0.1.5"));
+        Assert.Equal(X, Assert.Single(machine.AliveNow).Version);
+    }
+
+    [Theory]
+    [InlineData("blocks")]
+    [InlineData("throws")]
+    public void An_ask_whose_cancellation_blocks_or_throws_neither_holds_nor_ends_the_switch(string callback)
+    {
+        var old = machine.Run(P, N);
+        using var release = new ManualResetEventSlim();
+        machine.OnAsk = (_, ct) =>
+        {
+            ct.Register(() => { if (callback == "throws") { throw new InvalidOperationException("the ask's callback"); } release.Wait(TimeSpan.FromSeconds(10)); });
+            return new TaskCompletionSource().Task;
+        };
+        var took = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var outcome = Switch(old);
+            Assert.True(took.Elapsed < TimeSpan.FromSeconds(5), $"the switch waited {took.Elapsed} for the ask's cancellation");
+            Assert.Equal((SwitchResult.Switched, true, HostSwitcher.HandOver), (outcome.Result, outcome.EndedByForce, machine.At($"end {old.Pid}")));
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public void A_repair_of_one_profile_does_not_clear_the_proof_another_still_owes()
+    {
+        const string Q = "second";
+        machine.Record = new InstallState(X, N, null, 1, []);
+        var first = machine.Run(P, N);
+        var second = machine.Run(Q, N);
+        machine.CrashAfter = "start:1";
+        Assert.Throws<FakeHostProcesses.Crashed>(() => machine.Pump(machine.Switcher().RunAsync(Q, machine.Record, X, second, machine.Verifies)));
+        machine.PowerBackOn();
+        Assert.Equal(new Step.Switch(P, X, first), Reconcile.Next(machine.Seen(P, null, N, X) with { Profiles = [P, Q] }));
+
+        Assert.Equal(SwitchResult.Switched, Switch(first).Result);
+
+        var onX = machine.AliveNow.Single(p => p.Seen.Profile == Q).Seen;
+        Assert.Equal(new Step.Switch(Q, X, onX), Reconcile.Next(machine.Seen(P, null, N, X) with { Profiles = [P, Q] }));
+    }
+
+    [Fact]
+    public void A_host_owing_its_proof_on_a_held_current_with_nothing_to_return_to_is_not_up_to_date()
+    {
+        var now = machine.Time.GetUtcNow();
+        machine.Record = new InstallState(X, null, null, 1, [new FailedProof("0.1.5", InstallState.FailedProofLimit, now)], [P]);
+        machine.Run(P, X);
+        var step = Assert.IsType<Step.Nothing>(Reconcile.Next(machine.Seen(P, null, X)));
+        Assert.Equal(now + InstallState.FailedProofExpiry, step.LookAgainAt);
+        Assert.StartsWith("default's host runs 0.1.5 but has not proved itself", step.Why);
     }
 }
