@@ -6,8 +6,10 @@ namespace AgentBridge.Local.Updates;
 public enum SwitchResult { Switched, Returned, Unfinished }
 
 // State is the record as this run left it. HostAway is from the old host being gone to the new one proving itself
-// (or, returned, to the previous one being started); null when no host was started here.
-public sealed record SwitchOutcome(SwitchResult Result, InstallState State, string Said, TimeSpan? HostAway, bool EndedByForce, Proof? Proof);
+// (or, returned, to the previous one being started); null when no host was started here. Measured is the switch's
+// record (#8398): its phases from the same instants, for SwitchRecord; null when no host was touched.
+public sealed record SwitchOutcome(SwitchResult Result, InstallState State, string Said, TimeSpan? HostAway, bool EndedByForce, Proof? Proof,
+    SwitchEntry? Measured = null);
 
 // #8403 (epic #8397): one profile's switch, start to finish, over IHostProcesses. Nothing in the product calls it yet.
 //
@@ -49,6 +51,10 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
 
         var forced = false;
         long? gone = null;
+        // Each mark is taken with the timestamp beside it, so the record's numbers are this sequence's own.
+        var measured = new SwitchEntry { Cause = trial ? "update" : "repair", By = "supervisor", From = old?.Version, To = to.Version,
+            Layout = SwitchRecord.LayoutOf(to.Folder) };
+        void Mark(string phase) => measured = measured.With(phase, SwitchRecord.Now(time));
         HostSeen? started;
         if (old is not null && Reconcile.SameFolder(old.Folder, to.Folder) && hosts.Alive(old.Pid, old.Started))
         {
@@ -61,6 +67,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             {
                 // Elapsed time, never the wall clock: a clock set back or forward must not move either deadline (#9510).
                 var asked = time.GetTimestamp();
+                Mark(SwitchRecord.Asked);
                 var asking = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 // The clock runs from before the ask, and the host is watched while the ask is made: one that leaves while
                 // the ask still blocks is gone from then, not from when the ask returns (#9510).
@@ -80,12 +87,14 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                     if (!hosts.End(old.Pid, old.Started))
                     {
                         return Said(SwitchResult.Unfinished, recorded, $"{profile}'s host (pid {old.Pid}) could not be ended, so {to.Version} was not started; "
-                            + "the next look tries again", null, true, null);
+                            + "the next look tries again", null, true, null, measured);
                     }
                 }
             }
             gone = time.GetTimestamp();
+            Mark(SwitchRecord.Exited);
             started = hosts.Start(profile, to);
+            if (started is not null) { Mark(SwitchRecord.Started); }
         }
 
         Proof? proof = null;
@@ -102,14 +111,17 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         // nothing (#9510, Q35).
         if (proof is { Serving: true } && hosts.Alive(started!.Pid, started.Started))
         {
+            Mark(SwitchRecord.Proved);
             TimeSpan? away = gone is { } wentAt ? time.GetElapsedTime(wentAt) : null;
+            // d1 = c (#10749): later than the 5 s a normal switch takes, but proved inside the 20 s, so it stands; it is said.
+            var slow = away > AwayTarget ? FormattableString.Invariant($"; slow: the host was away {away.Value.TotalSeconds:0.0} s (over {AwayTarget.TotalSeconds:0} s)") : "";
             var relay = proof.RelayConnected ? "" : "; the relay is not connected yet";
             var unresolved = proof.Unresolved.Count == 0 ? "" : $"; not re-attached: {string.Join(", ", proof.Unresolved)}";
             // One write: until it lands the machine is on the old version with a release on trial, after it on the new.
             var proven = (trial ? recorded with { Current = to, Previous = state.Current, Pending = null } : recorded).Proved(profile);
             return write(recorded, proven) is { } committed
-                ? Said(SwitchResult.Switched, committed, (trial ? $"updated to {to.Version}" : $"{profile}'s host is on {to.Version}") + relay + unresolved, away, forced, proof)
-                : Said(SwitchResult.Unfinished, recorded, $"{to.Version} is serving but the record could not be written; the next look reads its proof again", away, forced, proof);
+                ? Said(SwitchResult.Switched, committed, (trial ? $"updated to {to.Version}" : $"{profile}'s host is on {to.Version}") + slow + relay + unresolved, away, forced, proof, measured)
+                : Said(SwitchResult.Unfinished, recorded, $"{to.Version} is serving but the record could not be written; the next look reads its proof again", away, forced, proof, measured);
         }
 
         var why = started is null ? "could not be started"
@@ -120,12 +132,13 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         {
             // Two hosts of one profile cannot run, so the previous one is not started over it. Not counted: the next
             // look finds this host on the pending folder and reads its proof again.
-            return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and could not be ended (pid {started.Pid}); the next look tries again", null, forced, proof);
+            return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and could not be ended (pid {started.Pid}); the next look tries again", null, forced, proof, measured);
         }
         // The version that worked comes back before anything is written: the host being away is what a person sees. It
         // counts as back only while it runs: one that exits at once leaves no host at all (#9510, Q35).
         var returned = hosts.Start(profile, back);
         var isBack = returned is not null && hosts.Alive(returned.Pid, returned.Started);
+        if (isBack) { Mark(SwitchRecord.Returned); }
         TimeSpan? down = gone is { } at ? time.GetElapsedTime(at) : null;
         // Returned only when both happened: the previous host runs and the count is on disk. A count that is not written
         // would let every look try the release again without end, so that is said and left to the next look.
@@ -136,16 +149,16 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             : $"{back.Version} could not be started again either; the next look starts it";
         if (counted is null)
         {
-            return Said(SwitchResult.Unfinished, recorded, failed + running + "; the failed proof could not be counted, so the next look tries again", down, forced, proof);
+            return Said(SwitchResult.Unfinished, recorded, failed + running + "; the failed proof could not be counted, so the next look tries again", down, forced, proof, measured);
         }
         return Said(isBack ? SwitchResult.Returned : SwitchResult.Unfinished, counted, failed + running
-            + $" (failed proof {counted.FailedProofsOf(to.Version, time.GetUtcNow())} of {InstallState.FailedProofLimit})", down, forced, proof);
+            + $" (failed proof {counted.FailedProofsOf(to.Version, time.GetUtcNow())} of {InstallState.FailedProofLimit})", down, forced, proof, measured);
     }
 
-    SwitchOutcome Said(SwitchResult result, InstallState state, string said, TimeSpan? away, bool forced, Proof? proof)
+    SwitchOutcome Said(SwitchResult result, InstallState state, string said, TimeSpan? away, bool forced, Proof? proof, SwitchEntry? measured = null)
     {
         log("switch: " + said);
-        return new(result, state, said, away, forced, proof);
+        return new(result, state, said, away, forced, proof, measured is null ? null : measured with { Result = result.ToString().ToLowerInvariant() });
     }
 
     // Never awaited by the sequence: an ask that hangs, throws or is refused costs nothing but its log line.

@@ -1525,8 +1525,9 @@ D8 (#8397) is that an update leaves the host away for no more than 5 s. Until th
 were three stopwatch cycles from one machine and nothing else, so every switch of a
 profile's host now has a record of its phases. It is a measurement and nothing else:
 nothing reads it to decide anything, and a record that is missing, from another format,
-damaged or over 16 KiB is "no measurement", never an error. Dark: nothing in the product
-writes it yet, and what does will run only where `update-owner.json` names the supervisor.
+damaged or over 16 KiB is "no measurement", never an error. Dark: the supervisor's look
+(`UpdateSupervisor`) writes it after each switch `HostSwitcher` makes, and nothing in the
+product runs the supervisor until `update-owner.json` names it.
 
 **Where.** Beside the install record and the host's proof, one per profile:
 `<root>\host-switch.<profile>.json` (the last switch, replaced whole by a rename) and
@@ -1538,8 +1539,10 @@ supervisor's read of its proof (`proved`), or else the later of its pipe listeni
 stores open. It is HostSwitcher's `HostAway`, from the same two instants. Before it, the
 *hand-over* (`asked` to `exited`) has its own 3 s budget, and after the start the proof
 has its 20 s (HostSwitcher). A switch whose host is away longer than 5 s but proves itself
-inside the 20 s stays switched and its line says `slow (over 5 s)` (#10749, owner decision
-d1 = c: slowness is never a reason to go back); a failed proof says `failed`. Marks of
+inside the 20 s stays switched, its line says `slow (over 5 s)` and the switcher's own
+report says `slow: the host was away N s (over 5 s)` (#10749, owner decision d1 = c:
+slowness is never a reason to go back); a failed proof says `failed`. The look logs the
+line and writes the record once the switch is over, so no step of it waits for them. Marks of
 one process are compared on its monotonic clock, marks of two by wall clock, and where that
 clock went back in between the phase reads `?`, never a negative time:
 

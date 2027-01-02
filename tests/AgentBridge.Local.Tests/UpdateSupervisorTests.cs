@@ -52,6 +52,31 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(Works, InstallStateFile.Read(root).State!.Current);
     }
 
+    // #8398: once a switch is over, the look writes its line to the log and its record beside the install record.
+    [Fact]
+    public void A_look_that_switches_logs_the_switch_line_and_keeps_its_record_beside_the_install_record()
+    {
+        Verified(Works);
+        Verified(Broken);
+        var before = InstallStateFile.Write(root, null, new(Works, null, null, 0, [])).Written!;
+        var machine = new FakeHostProcesses(before);
+        machine.OnAsk = (host, _) => { host.ExitsAt = machine.Time.GetUtcNow(); return Task.CompletedTask; };
+        machine.ProofOf[Broken.Version] = ran => Task.FromResult(ran >= TimeSpan.FromSeconds(6) ? FakeHostProcesses.Serving : null);
+        machine.Run("default", Works);
+        var log = new List<string>();
+
+        machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
+            machine.Time, log.Add) { Poll = TimeSpan.FromMilliseconds(10), Calls = machine.Calls.Run }.LookAsync());
+
+        var path = InstallStateFile.SwitchPath(root, "default")!;
+        var line = SwitchRecord.Summarize(SwitchRecord.Read(path)!).Line;
+        Assert.StartsWith("switch: host away 6.0 s, slow (over 5 s) (hand-over 0.0 of 3:", line);
+        Assert.Equal(line, Assert.Single(log, l => l.StartsWith("switch: host away", StringComparison.Ordinal)));
+        Assert.Equal(line, SwitchRecord.Summarize(Assert.Single(SwitchRecord.History(path))).Line);
+        Assert.Equal(Broken, InstallStateFile.Read(root).State!.Current);
+    }
+
     // The record lost after an update (damaged, or never written by an older launcher): the look rebuilds it from the
     // verified folders and the host's own folder, and touches no host.
     [Fact]

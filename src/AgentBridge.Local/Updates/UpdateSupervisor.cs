@@ -54,6 +54,7 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 // A fallback is started only from a folder this look saw verify (#10777).
                 var outcome = await switcher.RunAsync(to.Profile, state!, to.To, to.Old,
                     v => folders.Any(f => f.Verifies && Reconcile.SameFolder(f.Version.Folder, v.Folder)), ct).ConfigureAwait(false);
+                Measure(to.Profile, outcome.Measured);
                 // A host put back on current that failed its proof, and was counted: its payload may be why (#10783).
                 var now = time.GetUtcNow();
                 if (to.To == state!.Current && outcome.State.FailedProofsOf(to.To.Version, now) > state.FailedProofsOf(to.To.Version, now)) { Recheck(to.To, outcome.State); }
@@ -94,5 +95,15 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
         var (written, why) = InstallStateFile.Write(root, expected, next);
         if (written is null) { log($"supervisor: the record could not be written: {why}"); }
         return written;
+    }
+
+    // #8398: the switch's line in the log, and its record beside the install record, written once the switch is over so
+    // no step of it waits for them. One that cannot be written is a measurement lost, and said.
+    void Measure(string profile, SwitchEntry? measured)
+    {
+        if (measured is null) { return; }
+        log(SwitchRecord.Summarize(measured).Line);
+        if (InstallStateFile.SwitchPath(root, profile) is not { } path || !SwitchRecord.Write(path, measured) || !SwitchRecord.Append(path, measured))
+        { log($"switch: not measured: {profile}'s switch record could not be written"); }
     }
 }
