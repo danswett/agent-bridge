@@ -362,10 +362,12 @@ what must survive it is kept continuously. Every typed send, whatever sent it (a
 `/exit`), is written to `<profile>\typed-sends-in-flight.json` before its injector worker starts and taken out when the
 worker ends, typed or not; a worker whose end is not known keeps its mark. The file is
 `{ "sends": [{ "pid", "sessions": [id], "at" }] }`: at most 16 sends of 4 sessions each (there is one typing slot, so
-seldom more than one), removed when none is in flight. A mark that cannot be written within 250 ms, or whose switch-file
-or session read hangs, is said once in the log and never holds or refuses the send. The next host reads the file once as
+seldom more than one), removed when none is in flight; a send past the bound is typed unmarked and that is logged. A
+mark that cannot be written within 250 ms, or whose switch-file or session read hangs, never holds or refuses the send;
+each kind of failure is said once in the log. The next host reads the file once as
 it starts, off the path to serving, removes it, and says for each mark
-`a typed message to session <id> may not have arrived: the host before this one ended while typing it`. "May": the
+`a typed message to session <id> may not have arrived: the host before this one ended while typing it (begun <UTC date
+and time>)`, so an old file does not read as recent. "May": the
 worker is a process of its own and can finish after its host has gone. Marks are written and read only where
 `update-owner.json` names the supervisor; they survive the process being ended, not a power cut.
 It runs only where `update-owner.json` in the installation's root names the supervisor, read at each ask; elsewhere the

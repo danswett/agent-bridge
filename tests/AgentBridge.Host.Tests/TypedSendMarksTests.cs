@@ -77,7 +77,7 @@ public sealed class TypedSendMarksTests : IDisposable
 
         var send = Assert.Single(left);
         Assert.Equal((7, "1a2b3c4d-0000-seven", time.GetUtcNow().AddSeconds(-5)), (send.Pid, Assert.Single(send.Sessions), send.At));
-        Assert.Equal("a typed message to session 1a2b3c4d may not have arrived: the host before this one ended while typing it (begun 20:01:02Z)", Assert.Single(logged));
+        Assert.Equal("a typed message to session 1a2b3c4d may not have arrived: the host before this one ended while typing it (begun 2026-12-18 20:01:02Z)", Assert.Single(logged));
         Assert.False(File.Exists(Mark));
         Assert.Same(left, await next.Previous()); // read once: asking again reads nothing and says nothing more
         Assert.Empty(await Marks().Previous());
@@ -126,6 +126,21 @@ public sealed class TypedSendMarksTests : IDisposable
         Assert.All(left, send => Assert.Equal(4, send.Sessions.Count));
     }
 
+    // Q43: reaching the bound is said, and one failure said does not silence a different one later: each is said once.
+    [Fact]
+    public async Task The_bound_and_a_failed_write_are_each_said_once()
+    {
+        var never = new TaskCompletionSource<InjectionResult>();
+        var marks = Marks(at: Path.Combine(folder, "gone"));
+        var started = new SemaphoreSlim(0);
+        var typist = marks.Over(new Typist(() => { started.Release(); return never.Task; }));
+
+        for (var i = 0; i < TypedSendMarks.Most + 3; i++) { _ = typist.InjectAsync(9, Keys()); Assert.True(await started.WaitAsync(Patience)); }
+        await Settled(marks);
+
+        Assert.Single(logged, m => m.Contains("typed sends are not being marked"));
+        Assert.Single(logged, m => m.Contains($"{TypedSendMarks.Most} typed sends are already marked"));
+    }
     // Dark: without the switch file a typed send touches no file, as before.
     [Fact]
     public async Task Nothing_is_written_where_updates_are_not_the_supervisors()

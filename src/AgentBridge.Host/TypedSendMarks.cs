@@ -17,7 +17,7 @@ namespace AgentBridge.Host;
 //
 // Bounded and self-clearing: one small file of the sends in flight now (seldom more than one: there is one typing slot),
 // removed when there are none, and read once and removed by the next host. It never refuses a send, and holds one for
-// WriteWithin at most: a failure is said once and typed over, and a read or a log that hangs holds nothing. It survives
+// WriteWithin at most: each kind of failure is said once and typed over, and a read or a log that hangs holds nothing. It survives
 // the process being ended, which is the case it is for; it is not flushed to the disk, so not a power cut.
 // Dark: nothing is written unless the installation is the supervisor's, because only a hand-over ends a host mid-send.
 internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, Func<int, IEnumerable<string>> sessionsOf, TimeProvider time, Action<string> log)
@@ -41,7 +41,9 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
     TaskCompletionSource? pendingDone;
     long last, askedAt;
     bool owns, asked, writing, refreshing;
-    int said, probing;
+    int probing;
+    // Q43: each reason is said once in a host's life, so one said does not silence a different one later.
+    readonly HashSet<string> said = [];
 
     // Tests: runs as a write begins, so one can be held; and every write queued so far, late marks' removals too, has run.
     internal Action? Writing { get; init; }
@@ -87,7 +89,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
             foreach (var send in cut)
             {
                 var who = send.Sessions.Count > 0 ? $"session {string.Join(", ", send.Sessions.Select(s => s[..Math.Min(8, s.Length)]))}" : $"the console of pid {send.Pid}";
-                Say($"a typed message to {who} may not have arrived: the host before this one ended while typing it (begun {send.At.UtcDateTime:HH:mm:ss}Z)");
+                Say($"a typed message to {who} may not have arrived: the host before this one ended while typing it (begun {send.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z)");
             }
             return cut;
         }
@@ -112,7 +114,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         if (Interlocked.Increment(ref probing) > Most)
         {
             Interlocked.Decrement(ref probing);
-            SayLater("a typed send was not marked before it began (its reads are held); it is typed all the same");
+            SayLater("held", "a typed send was not marked before it began (its reads are held); it is typed all the same");
             return Task.FromResult(0L);
         }
         var timeout = Task.Delay(WriteWithin, time);
@@ -127,7 +129,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // Copilot on #8508: said off this thread, so a log that blocks cannot hold the send either.
-            SayLater($"a typed send was not marked before it began ({e.GetType().Name}); it is typed all the same");
+            SayLater("late " + e.GetType().Name, $"a typed send was not marked before it began ({e.GetType().Name}); it is typed all the same");
         }
         return marked;
     }
@@ -140,11 +142,16 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         catch (Exception e) when (e is not OutOfMemoryException) { sessions = []; }
         lock (sync)
         {
-            if (inFlight.Count >= Most) { return (0, Task.CompletedTask); }
-            long id;
-            inFlight[id = ++last] = new(processId, sessions, time.GetUtcNow());
-            return (id, Flush());
+            if (inFlight.Count < Most)
+            {
+                long id;
+                inFlight[id = ++last] = new(processId, sessions, time.GetUtcNow());
+                return (id, Flush());
+            }
         }
+        // Q43: the bound reached is said, off this read's thread.
+        SayLater("full", $"{Most} typed sends are already marked; this one is typed unmarked");
+        return (0, Task.CompletedTask);
     }
 
     // Copilot on #8508: once the worker is known to have gone. A worker whose end is unknown keeps its mark, so a host
@@ -184,7 +191,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
                 (now, done, pending, pendingDone) = (pending, pendingDone!, null, null);
             }
             try { Write(now); }
-            catch (Exception e) when (e is not OutOfMemoryException) { SayOnce($"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
+            catch (Exception e) when (e is not OutOfMemoryException) { SayOnce("write " + e.GetType().Name, $"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
             finally { done.TrySetResult(); }
         }
     }
@@ -199,7 +206,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
             File.WriteAllBytes(path + ".tmp", JsonSerializer.SerializeToUtf8Bytes(new Marks(now), ProtocolJson.Options));
             File.Move(path + ".tmp", path, overwrite: true);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { SayOnce($"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { SayOnce("write " + e.GetType().Name, $"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
     }
 
     void Remove()
@@ -230,10 +237,18 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         _ = work.ContinueWith(w => { lock (sync) { tracked.Remove(w); } }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    // Nothing is started once it has been said: SayOnce says one thing in a host's life.
-    void SayLater(string message) { if (Volatile.Read(ref said) == 0) { Track(Task.Run(() => SayOnce(message))); } }
+    // Nothing is started for a reason already said.
+    void SayLater(string reason, string message)
+    {
+        lock (sync) { if (said.Contains(reason)) { return; } }
+        Track(Task.Run(() => SayOnce(reason, message)));
+    }
 
-    void SayOnce(string message) { if (Interlocked.Exchange(ref said, 1) == 0) { Say(message); } }
+    void SayOnce(string reason, string message)
+    {
+        lock (sync) { if (!said.Add(reason)) { return; } }
+        Say(message);
+    }
 
     void Say(string message)
     {
