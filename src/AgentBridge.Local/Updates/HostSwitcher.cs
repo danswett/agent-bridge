@@ -3,7 +3,8 @@ namespace AgentBridge.Local.Updates;
 // Switched: the host from `to` proved itself, and the record says so. Returned: it did not; the version that worked was
 // started again and the failed proof counted. Unfinished: the sequence stopped where the next look goes on from,
 // including a failed proof whose previous host could not be started again or whose count could not be written.
-public enum SwitchResult { Switched, Returned, Unfinished }
+// Unverified: `to`'s folder failed its check before the old host was asked to leave, so no host was touched or counted.
+public enum SwitchResult { Switched, Returned, Unfinished, Unverified }
 
 // State is the record as this run left it. HostAway is from the old host being gone to the new one proving itself
 // (or, returned, to the previous one being started); null when no host was started here.
@@ -57,6 +58,16 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         }
         else
         {
+            // Checked and held before the old host is asked: a folder that no longer verifies is never switched to, and
+            // the check never runs while no host serves (#10811). It is reported as Reconcile reports such a folder, and
+            // not counted: no host of it ran.
+            if (hosts.Pin(to) is not { } pinned)
+            {
+                return Said(SwitchResult.Unverified, recorded, $"could not switch to {to.Version}: the folder of {to.Version} is missing or fails verification, "
+                    + $"so {profile}'s host was left as it is", null, false, null);
+            }
+            // Let go if the switch stops before Start; once handed to Start, the lease is the host's for its life.
+            using var held = new Held(pinned);
             if (old is not null && hosts.Alive(old.Pid, old.Started))
             {
                 // Elapsed time, never the wall clock: a clock set back or forward must not move either deadline (#9510).
@@ -85,7 +96,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 }
             }
             gone = time.GetTimestamp();
-            started = hosts.Start(profile, to);
+            started = hosts.Start(profile, to, held.Take());
         }
 
         Proof? proof = null;
@@ -124,7 +135,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         }
         // The version that worked comes back before anything is written: the host being away is what a person sees. It
         // counts as back only while it runs: one that exits at once leaves no host at all (#9510, Q35).
-        var returned = hosts.Start(profile, back);
+        var returned = hosts.Pin(back) is { } again ? hosts.Start(profile, back, again) : null;
         var isBack = returned is not null && hosts.Alive(returned.Pid, returned.Started);
         TimeSpan? down = gone is { } at ? time.GetElapsedTime(at) : null;
         // Returned only when both happened: the previous host runs and the count is on disk. A count that is not written
@@ -167,5 +178,12 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var made = new TaskCompletionSource<T>();
         Calls(() => { try { made.SetResult(call()); } catch (Exception e) { made.SetException(e); } });
         return made.Task;
+    }
+
+    sealed class Held(IDisposable lease) : IDisposable
+    {
+        IDisposable? lease = lease;
+        public IDisposable Take() { var taken = lease!; lease = null; return taken; }
+        public void Dispose() { lease?.Dispose(); lease = null; }
     }
 }

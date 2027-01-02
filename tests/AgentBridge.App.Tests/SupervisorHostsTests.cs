@@ -58,6 +58,9 @@ public sealed class SupervisorHostsTests : IDisposable
         return folder;
     }
 
+    static HostSeen? Start(SupervisorHosts hosts, string profile, VersionRef version) =>
+        hosts.Pin(version) is { } pinned ? hosts.Start(profile, version, pinned) : null;
+
     NativeHostProcesses.Observed Seen(int pid, string folder, string? arguments, DateTimeOffset? at = null) =>
         new(pid, Path.Combine(folder, HostImage), arguments is null ? null : $"\"{Path.Combine(folder, HostImage)}\" {arguments}", at ?? At);
 
@@ -104,7 +107,7 @@ public sealed class SupervisorHostsTests : IDisposable
         var folder = Payload();
         var hosts = Hosts();
 
-        Assert.Equal(host, hosts.Start("work", v2));
+        Assert.Equal(host, Start(hosts, "work", v2));
 
         var info = Assert.Single(started);
         Assert.Equal((Path.Combine(folder, HostImage), folder), (info.FileName, info.WorkingDirectory));
@@ -121,7 +124,7 @@ public sealed class SupervisorHostsTests : IDisposable
     {
         var folder = Payload();
         var hosts = Hosts();
-        hosts.Start("work", v2);
+        Start(hosts, "work", v2);
         running.Add(Seen(42, folder, "serve --profile work"));
         Assert.Equal((1, 1), (hosts.Running()!.Count, hosts.Leased));
 
@@ -135,7 +138,7 @@ public sealed class SupervisorHostsTests : IDisposable
     {
         File.WriteAllText(Path.Combine(Payload(), HostImage), "the hosT");
 
-        Assert.Null(Hosts().Start("work", v2));
+        Assert.Null(Start(Hosts(), "work", v2));
         Assert.Empty(started);
     }
 
@@ -155,7 +158,7 @@ public sealed class SupervisorHostsTests : IDisposable
         else { Directory.CreateSymbolicLink(link, root); }
         try
         {
-            Assert.Null(Hosts(link).Start("work", v2));
+            Assert.Null(Start(Hosts(link), "work", v2));
             Assert.Empty(started);
         }
         finally { Directory.Delete(link); }
@@ -170,7 +173,7 @@ public sealed class SupervisorHostsTests : IDisposable
     public void No_host_is_started_but_a_profiles_from_a_version_folder_of_this_installation(string profile, string where)
     {
         Folder("current");
-        Folder("slots", $"1.2.0-{Sha}");
+        Payload();
         Directory.CreateDirectory(root + "-outside");
         File.WriteAllText(Path.Combine(root + "-outside", HostImage), "");
         var version = where switch
@@ -181,8 +184,10 @@ public sealed class SupervisorHostsTests : IDisposable
             _ => v2,
         };
 
-        Assert.Null(Hosts().Start(profile, version));
+        Assert.Null(Start(Hosts(), profile, version));
         Assert.Empty(started);
+        // A profile refused at the start lets go of the folder it was handed pinned.
+        File.WriteAllText(Path.Combine(root, "slots", $"1.2.0-{Sha}", HostImage), "changed");
     }
 
     [Theory]

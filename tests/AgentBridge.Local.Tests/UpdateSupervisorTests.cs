@@ -231,6 +231,26 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Contains(new Step.Prepare(Works), new[] { Look(machine), Look(machine) });
     }
 
+    // #10811: the switch checks the release's folder before the old host is asked to leave. One that no longer matches its
+    // kept verification is not switched to, the old host is left serving, and the look prepares the release again.
+    [Fact]
+    public void A_release_whose_payload_no_longer_matches_is_prepared_again_and_its_old_host_left_serving()
+    {
+        Verified(Works);
+        Payload(Broken, "a file differs");
+        var before = InstallStateFile.Write(root, null, new(Works, null, null, 0, [])).Written!;
+        var machine = new FakeHostProcesses(before);
+        var old = machine.Run("default", Works);
+        machine.FailsVerification.Add(Broken.Version);
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
+            machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
+
+        Assert.IsType<Step.Switch>(Look());
+        Assert.Equal(new Step.Prepare(Broken), Look());
+        Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
+    }
+
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()

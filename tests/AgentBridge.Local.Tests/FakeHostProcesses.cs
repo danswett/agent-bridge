@@ -84,6 +84,7 @@ sealed class FakeHostProcesses : IHostProcesses
         public DateTimeOffset? ExitsAt;
         public bool Ended;
         public bool CannotBeEnded { get; set; }
+        public Lease? Lease;
     }
 
     // The power going off: every later call into the machine throws this out of the switcher.
@@ -96,6 +97,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public readonly List<Running> Processes = [];
     public readonly List<string> Journal = [];
     public readonly List<string> Log = [];
+    public readonly List<Lease> Leases = [];
     public InstallState Record;
     public bool RecordCannotBeWritten;
     // What the old host does with the ask. The default is the worst polite answer: yes, and then it stays.
@@ -176,19 +178,39 @@ sealed class FakeHostProcesses : IHostProcesses
         Guard();
         var process = Processes.SingleOrDefault(p => p.Seen.Pid == pid && p.Seen.Started == started);
         if (process is { CannotBeEnded: true }) { Journal.Add($"{Stamp} end refused {pid}"); return false; }
-        if (process is not null && AliveNow.Contains(process)) { process.Ended = true; Did($"end {pid}", "end"); }
+        if (process is not null && AliveNow.Contains(process)) { process.Ended = true; process.Lease?.Dispose(); Did($"end {pid}", "end"); }
         return true;
     }
 
-    public HostSeen? Start(string profile, VersionRef version)
+    public HostSeen? Start(string profile, VersionRef version, IDisposable pinned)
     {
         Guard();
         Assert.DoesNotContain(AliveNow, p => p.Seen.Profile == profile);   // two hosts of one profile never run
-        if (CannotStart.Contains(version.Version)) { Journal.Add($"{Stamp} start refused {version.Version}"); return null; }
+        var lease = Assert.IsType<Lease>(pinned);
+        Assert.Equal((version, false), (lease.Version, lease.Released));
+        if (CannotStart.Contains(version.Version)) { lease.Dispose(); Journal.Add($"{Stamp} start refused {version.Version}"); return null; }
         var seen = Run(profile, version);
+        Processes[^1].Lease = lease;
         if (ExitsAtStart.Contains(version.Version)) { Processes[^1].ExitsAt = Time.GetUtcNow(); }
         Did($"start {version.Version}", "start");
         return seen;
+    }
+
+    // The payload check and hold (SupervisorHosts reads every file of the folder here); Leases are all it handed out.
+    public IDisposable? Pin(VersionRef version)
+    {
+        Guard();
+        if (FailsVerification.Contains(version.Version)) { Journal.Add($"{Stamp} pin refused {version.Version}"); return null; }
+        Did($"pin {version.Version}", "pin");
+        Leases.Add(new(version));
+        return Leases[^1];
+    }
+
+    public sealed class Lease(VersionRef version) : IDisposable
+    {
+        public VersionRef Version => version;
+        public bool Released { get; private set; }
+        public void Dispose() => Released = true;
     }
 
     public async Task<Proof?> ReadProof(HostSeen host, CancellationToken ct)

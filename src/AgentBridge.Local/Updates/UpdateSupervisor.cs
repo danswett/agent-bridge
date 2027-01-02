@@ -42,7 +42,7 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 Write(state!, Reconcile.Returned(state!));
                 break;
             case Step.StartHost start:
-                if (hosts.Start(start.Profile, start.Version) is null)
+                if ((hosts.Pin(start.Version) is { } pinned ? hosts.Start(start.Profile, start.Version, pinned) : null) is null)
                 {
                     log($"supervisor: {start.Profile}'s host could not be started from {start.Version.Version}");
                     Recheck(start.Version, state!);
@@ -57,6 +57,9 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 // A host put back on current that failed its proof, and was counted: its payload may be why (#10783).
                 var now = time.GetUtcNow();
                 if (to.To == state!.Current && outcome.State.FailedProofsOf(to.To.Version, now) > state.FailedProofsOf(to.To.Version, now)) { Recheck(to.To, outcome.State); }
+                // A folder whose kept verification no longer holds loses it, so the next look prepares it instead of
+                // planning the same switch again (#10811).
+                if (outcome.Result == SwitchResult.Unverified) { Recheck(to.To, outcome.State); }
                 break;
             case Step.Nothing nothing:
                 log($"supervisor: {nothing.Why}");

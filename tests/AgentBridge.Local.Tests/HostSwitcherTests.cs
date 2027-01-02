@@ -26,13 +26,57 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         var outcome = Switch(old);
 
         Assert.Equal((SwitchResult.Switched, false), (outcome.Result, outcome.EndedByForce));
-        Assert.Equal(["write", $"ask {old.Pid}", "start 0.1.5", "proof 0.1.5", "write"], machine.Effects);
+        // The folder is checked and held before the old host is asked, never while no host runs (#10811).
+        Assert.Equal(["write", "pin 0.1.5", $"ask {old.Pid}", "start 0.1.5", "proof 0.1.5", "write"], machine.Effects);
         Assert.Equal(0.4 * Second, machine.At("start 0.1.5"));
         // The host was away for as long as the new one took to serve, and the sequence added nothing of its own.
         Assert.Equal(0.7 * Second, outcome.HostAway);
         Assert.Equal(1.1 * Second, machine.Elapsed);
         output.WriteLine($"happy path, fake clock: old host left {machine.At("start 0.1.5").TotalSeconds:0.0} s after the ask; "
             + $"host away {outcome.HostAway!.Value.TotalSeconds:0.0} s (budget 5 s); whole switch {machine.Elapsed.TotalSeconds:0.0} s");
+    }
+
+    [Fact]
+    public void A_release_whose_folder_no_longer_verifies_is_not_switched_to_and_the_old_host_is_never_asked_to_leave()
+    {
+        var old = machine.Run(P, N);
+        machine.FailsVerification.Add("0.1.5");
+
+        var outcome = Switch(old);
+
+        Assert.Equal("could not switch to 0.1.5: the folder of 0.1.5 is missing or fails verification, so default's host was left as it is", outcome.Said);
+        Assert.DoesNotContain(machine.Effects, e => e.StartsWith("ask") || e.StartsWith("end") || e.StartsWith("start"));
+        Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
+        Assert.Equal(0, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
+        Assert.Equal(SwitchResult.Unverified, outcome.Result);
+    }
+
+    [Theory]
+    [InlineData("the old host cannot be ended")]
+    [InlineData("the switch is cancelled during the hand-over")]
+    public void A_switch_that_stops_before_the_start_lets_the_pinned_folder_go(string abort)
+    {
+        var old = machine.Run(P, N);
+        using var cancel = new CancellationTokenSource();
+        if (abort.Contains("cancelled")) { machine.OnAsk = (_, _) => { cancel.Cancel(); return Task.CompletedTask; }; }
+        else { machine.Processes.Single().CannotBeEnded = true; }
+
+        var run = machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Verifies, cancel.Token);
+        if (abort.Contains("cancelled")) { Assert.ThrowsAny<OperationCanceledException>(() => machine.Pump(run)); }
+        else { Assert.Equal(SwitchResult.Unfinished, machine.Pump(run).Result); }
+
+        Assert.DoesNotContain("start 0.1.5", machine.Effects);
+        Assert.True(Assert.Single(machine.Leases).Released);
+    }
+
+    [Fact]
+    public void The_started_hosts_pinned_folder_stays_held_for_its_life()
+    {
+        var old = machine.Run(P, N);
+        Assert.Equal(SwitchResult.Switched, Switch(old).Result);
+        var lease = Assert.Single(machine.Leases);
+        Assert.Equal((X, false), (lease.Version, lease.Released));
+        Assert.Same(lease, Assert.Single(machine.AliveNow).Lease);
     }
 
     [Fact]
