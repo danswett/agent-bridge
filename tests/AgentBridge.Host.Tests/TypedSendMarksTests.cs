@@ -122,8 +122,7 @@ public sealed class TypedSendMarksTests : IDisposable
         var typist = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
 
         for (var i = 0; i < 10; i++) { await Sent(typist.InjectAsync(7, Keys())); }
-        // Copilot on #8508: twenty changes queued behind the held write start no write of their own. How many writes follow
-        // the release is the scheduler's, so coalescing is asserted while the write is held.
+        // Copilot on #8508: changes queued behind the held write start no write of their own, asserted while it is held.
         await Task.Delay(50);
         Assert.Equal(1, Volatile.Read(ref writes));
         release.Set();
