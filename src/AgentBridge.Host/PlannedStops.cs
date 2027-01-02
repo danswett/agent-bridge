@@ -66,6 +66,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         BeginPumpStop();
         // Outside the lock: a waiting restart's callbacks may ask this class again.
         interrupt.Cancel();
+        // A fence lease this takes is kept on purpose, never given back: the host exits within moments, and a host.stop asked
+        // meanwhile answers busy.
         return await PrepareStopAsync(wait).ConfigureAwait(false) is not null;
     }
 
