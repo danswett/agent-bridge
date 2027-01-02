@@ -2,6 +2,7 @@ using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Local.Updates;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -15,7 +16,7 @@ public sealed class ProofReportTests : IDisposable
     readonly List<string> logged = [];
     readonly List<string> headless = [];
     readonly List<string> keepers = [];
-    bool serving = true, pipe = true;
+    bool serving = true, pipe = true, writes;
     SessionStopSafetySnapshot? pass = Pass();
     RelayState relay = RelayState.Connecting;
     string? fault, throws;
@@ -25,13 +26,16 @@ public sealed class ProofReportTests : IDisposable
 
     string Payload => Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-" + new string('a', 64))).FullName;
 
+    // The host Report() names, as a supervisor sees it running.
+    static readonly HostSeen Seen = new("default", 4120, 638700000000000000, "0.1.2", null);
+
     static SessionStopSafetySnapshot Pass(params (string Id, int? Pid)[] sessions) => new(2, null, [.. sessions.Select(s => new SessionStopSafety(
         new Session { Id = s.Id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() },
         s.Pid is { } pid ? new SessionProcess(pid, DateTimeOffset.UnixEpoch) : null, true, true))]);
 
     ProofReport Report() => new(new ProofInputs
     {
-        Version = "0.1.2", Payload = Payload, Profile = "default", Serving = () => serving,
+        Version = "0.1.2", Payload = Payload, Profile = "default", Root = writes ? root : null, Serving = () => serving,
         PipeAnswers = _ => pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task,
         Pass = () => throws == "pass" ? throw new IOException("pass") : pass,
         Headless = id => { if (throws != "keepers") { blocked?.Wait(); } return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
@@ -240,5 +244,92 @@ public sealed class ProofReportTests : IDisposable
 
         Assert.Equal(serving, report.Now().ToProof().Serving);
         Assert.Contains(serving ? "proof: serving" : "proof: the report stopped (IOException)", Assert.Single(logged));
+    }
+
+    // Dark: the report runs, and is written, only where update-owner.json names the supervisor.
+    [Theory]
+    [InlineData("{\"Owner\":\"supervisor\"}", true)]
+    [InlineData("{\"Owner\":\"app\"}", false)]
+    [InlineData(null, false)]
+    public void The_report_has_a_root_only_where_the_supervisor_owns_updates(string? owner, bool owns)
+    {
+        if (owner is not null) { File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), owner); }
+        Assert.Equal(owns ? root : null, ProofReport.SupervisorRoot(Payload));
+        Assert.Null(ProofReport.SupervisorRoot(Path.Combine(root, "elsewhere")));
+    }
+
+    [Fact]
+    public async Task With_a_root_the_report_is_also_a_file_beside_the_record_replacing_what_the_last_start_left()
+    {
+        writes = true;
+        File.WriteAllText(InstallStateFile.ProofPath(root, "default")!, "{\"version\":\"0.1.1\",\"pid\":1,\"final\":true,\"pipeAnswered\":true,\"storesOpen\":true,\"reattached\":true}");
+        pass = Pass(("typed-1", 100), ("headless-1", 300));
+        headless.Add("headless-1");
+        var report = Report();
+        HostProof? early = null;
+
+        await RunAsync(report, during: () => { early = InstallStateFile.ReadProof(root, Seen); lock (keepers) { keepers.Add("headless-1"); } });
+
+        // Written before it is final, so a supervisor with no pipe sees it as it comes.
+        Assert.True(early is { Pid: 4120, Final: false, Keepers: 0 } && early.ToProof().Serving);
+        Assert.Equal(["session headless-1: its keeper has not registered"], early!.Unresolved);
+        var read = InstallStateFile.ReadProof(root, Seen)!;
+        var said = report.Now();
+        Assert.Equal((said.Version, said.Folder, said.Pid, said.Started, said.At, true, 2), (read.Version, read.Folder, read.Pid, read.Started, read.At, read.Final, read.Sessions));
+        Assert.Equal(["host-proof.default.json", "slots"], Directory.GetFileSystemEntries(root).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+    }
+
+    // R8 P2 on #8510: a write that fails (the file held open for a moment) is tried again, so the supervisor is not left
+    // reading the last start's report, and the final one is written once the file can be.
+    [Fact]
+    public async Task A_report_that_cannot_be_written_for_a_moment_is_written_once_it_can_be()
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // holding the file stops its replacement only on Windows
+        writes = true;
+        var path = InstallStateFile.ProofPath(root, "default")!;
+        File.WriteAllText(path, "{\"version\":\"0.1.1\",\"pid\":4120,\"started\":638700000000000000,\"final\":true}");
+        pass = Pass(("typed-1", 100));
+        var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var report = Report();
+
+            await RunAsync(report, during: () => held.Dispose());
+
+            var read = InstallStateFile.ReadProof(root, Seen)!;
+            Assert.Equal(("0.1.2", true, true), (read.Version, read.Final, read.ToProof().Serving));
+            Assert.Equal(["proof: the report beside the record could not be written; it is tried again at each look, and the pipe still answers it",
+                "proof: the report beside the record is written again"], logged.Where(m => !m.StartsWith("proof: serving", StringComparison.Ordinal)));
+        }
+        finally { held.Dispose(); }
+    }
+
+    [Fact]
+    public async Task Host_proof_is_unknown_without_a_report_and_asked_on_the_pipe_counts_as_the_pipe_answering()
+    {
+        pipe = false;
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "default", Folder = root, Version = "0.1.2", Running = new(false), Machine = new("machine", "Fixture", "windows", "0.1.2"),
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { },
+        });
+        // Any caller the pipe admits may read it, as host.status: the supervisor needs no standing the host does not yet give it.
+        var handler = LocalApi.Handler(null!, control, new Script());
+        Assert.Null(await handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.Proof, default));
+        var report = control.Proof = Report();
+
+        var before = Assert.IsType<HostProof>(await handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.Proof, default));
+        await RunAsync(report);
+        relay = RelayState.Connected;
+        var after = Assert.IsType<HostProof>(await handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.Proof, default));
+
+        Assert.Equal((4120, true, false, false, false), (before.Pid, before.PipeAnswered, before.StoresOpen, before.Reattached, before.Final));
+        Assert.False(report.Now().PipeAnswered);
+        Assert.Equal((true, true, true, RelayState.Connected), (after.PipeAnswered, after.StoresOpen, after.Final, after.Relay));
+    }
+
+    sealed class Script : ICallerGuard
+    {
+        public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(CallerKind.Other, "a script");
     }
 }

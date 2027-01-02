@@ -338,3 +338,16 @@ three failed starts, or when no `Connected` arrives in 10 minutes while the prob
 (`CheckAfterFailedHost`) until a newer build is found ready. A host that connects, a relay that does not
 answer and a signed-out host end the watch quietly. There is no protocol change and no automatic
 downgrade (#568).
+
+## The host's proof of its own start (#8403)
+
+`ProofReport` (`AgentBridge.Host`) says what this start of the host has proved, for the update supervisor's switch
+(#8397, not in use yet): its pipe answers, its stores are open and its sessions are listed again (all three required), and
+beside those, never required, the relay's state, how many keepers have registered, and by name whatever is not back.
+Unlike #7279's `SwitchHealthReport` (which the old slot switch still uses), it is said on every start and needs no relay.
+It runs on every start, beside it and never in its way: it reads only what the host already holds, its store reads run off
+its own look, and it looks four times a second until it is final (all three proved and every headless session's keeper
+registered) or for 20 s. `host.proof` answers it at any moment ([local-pipe.md](protocol/local-pipe.md)), and it is also
+written to `host-proof.<profile>.json` in the installation's root, replaced on each change and then left alone. Dark: all
+of this happens only where `update-owner.json` names the supervisor; elsewhere no report runs and `host.proof` answers
+`unknown op`. The host never reads the file, and nothing in the host waits for the report or for the relay.

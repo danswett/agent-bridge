@@ -1525,6 +1525,18 @@ async Task<int> ServeAsync(HostHandover handover)
     hostInbox.Changed += control.Refresh;
     HostTurnWait.Push(headless, control);
     LocalServer? local = null;
+    // #8403 (epic #8397): this start's proof, for host.proof and the file beside the record. Dark: only where update-owner.json
+    // names the supervisor. It runs beside the start and nothing waits for it; the host never reads it back.
+    if (ProofReport.SupervisorRoot(AppContext.BaseDirectory) is { } proofRoot)
+    {
+        control.Proof = ProofReport.Start(new()
+        {
+            Version = HostVersion(), Payload = AppContext.BaseDirectory, Profile = profile, Root = proofRoot, Serving = () => startGate.IsServing,
+            PipeAnswers = ct => local is null ? Task.FromResult(false) : SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct),
+            Pass = source.CaptureStopSafety, Headless = hostInbox.Owns, KeeperSessions = () => [.. headless.Channels.Connected().Select(headless.Named).OfType<string>()],
+            Relay = () => control.RelayNow.State, StoreFault = () => hostInbox.Attention,
+        }, Log, stop.Token);
+    }
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.
     var rosterReads = new AgentBridge.Host.Fleet.RosterReadMetrics(HostLog.Write);

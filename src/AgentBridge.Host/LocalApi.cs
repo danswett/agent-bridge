@@ -9,7 +9,7 @@ namespace AgentBridge.Host;
 public static class LocalApi
 {
     // Management ops that only read.
-    static readonly HashSet<string> Reads = [HostOps.Status, HostOps.Subscribe, HostOps.RosterStats];
+    static readonly HashSet<string> Reads = [HostOps.Status, HostOps.Subscribe, HostOps.RosterStats, AgentBridge.Local.Updates.HostUpdateOps.Proof];
 
     // Session ops that act as the person.
     static readonly HashSet<string> Acts =

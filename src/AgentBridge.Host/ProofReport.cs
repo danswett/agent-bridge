@@ -11,6 +11,8 @@ sealed record ProofInputs
     public required string Version { get; init; }
     public required string Payload { get; init; }
     public required string Profile { get; init; }
+    // Where the report is also written: the installation's root, only where the supervisor owns updates. Null writes nothing.
+    public string? Root { get; init; }
     // The host has opened everything it opens before it serves, and serves (HostStartGate).
     public required Func<bool> Serving { get; init; }
     public required Func<CancellationToken, Task<bool>> PipeAnswers { get; init; }
@@ -50,8 +52,13 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             false, false, false, RelayState.Off, 0, 0, []);
     }
 
-    // What is known now, with the relay as it is this moment.
-    public HostProof Now() => Volatile.Read(ref current) with { Relay = host.Relay() };
+    // host.proof: what is known now, with the relay as it is this moment. Asked on the pipe, the answer is itself the
+    // pipe answering, so the caller is not told "not yet" by the very thing that proves otherwise.
+    public HostProof Now(bool onThePipe = false)
+    {
+        var said = Volatile.Read(ref current);
+        return said with { Relay = host.Relay(), PipeAnswered = said.PipeAnswered || onThePipe };
+    }
 
     public static ProofReport Start(ProofInputs host, Action<string> log, CancellationToken stopping)
     {
@@ -59,6 +66,10 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
         _ = Task.Run(() => report.RunAsync(stopping), CancellationToken.None);
         return report;
     }
+
+    // Dark (#8397): the installation's root where update-owner.json names the supervisor, else null. Then no report runs,
+    // and host.proof answers "unknown op", as a host from before it does.
+    public static string? SupervisorRoot(string payload) => UpdateOwner.RootOf(payload) is { } root && UpdateOwner.Supervisor(root) ? root : null;
 
     // Never throws: a report that fails says so in the log and leaves the last one standing.
     internal async Task RunAsync(CancellationToken stopping)
@@ -76,7 +87,24 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             Task<IReadOnlyCollection<string>>? keeping = null;
             IReadOnlyCollection<string> back = [];
             SessionStopSafetySnapshot? seen = null;
-            string? last = null;
+            // last is what was last said; written is what the file holds. A write that fails is tried again at every look
+            // until the file holds what was said, so one locked moment never leaves the supervisor an earlier report.
+            string? last = null, written = null;
+            var failing = false;
+            void Write(HostProof proof, string said)
+            {
+                if (host.Root is not { } root || written == said) { return; }
+                if (InstallStateFile.WriteProof(root, proof))
+                {
+                    if (failing) { log("proof: the report beside the record is written again"); }
+                    (written, failing) = (said, false);
+                }
+                else if (!failing)
+                {
+                    failing = true;
+                    log("proof: the report beside the record could not be written; it is tried again at each look, and the pipe still answers it");
+                }
+            }
             var pipe = false;
             while (true)
             {
@@ -109,11 +137,20 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 // Said again only when something in it changed, so a start says it a handful of times and then never again.
                 var now = $"{final}{pipe}{serving}{proof.Reattached}{proof.Relay}{proof.Sessions}{proof.Keepers}|{string.Join('|', unresolved)}";
                 if (now != last) { last = now; Volatile.Write(ref current, proof); }
+                Write(Volatile.Read(ref current), last);
                 if (final)
                 {
                     var served = proof.ToProof();
                     log($"proof: {(served.Serving ? "serving" : $"not serving ({served.Missing})")} {time.GetElapsedTime(began).TotalSeconds:0.0} s after it began: {proof.Sessions} session(s), "
                         + $"{proof.Keepers} keeper(s), relay {proof.Relay.ToString().ToLowerInvariant()}{(unresolved.Count == 0 ? "" : $"; unresolved: {string.Join("; ", unresolved)}")}");
+                    // The final report is what a supervisor decides on: its write is tried again for as long again, then given up.
+                    var retrying = time.GetTimestamp();
+                    while (host.Root is not null && written != last && time.GetElapsedTime(retrying) < Within)
+                    {
+                        await Task.Delay(Poll, time, stopping).ConfigureAwait(false);
+                        Write(Volatile.Read(ref current), last);
+                    }
+                    if (host.Root is not null && written != last) { log("proof: the final report beside the record could not be written; the pipe still answers it"); }
                     return;
                 }
                 await Task.Delay(Poll, time, stopping).ConfigureAwait(false);
