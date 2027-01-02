@@ -142,7 +142,9 @@ public sealed class HostSwitchTests : IDisposable
     {
         readonly ManualResetEventSlim release = new();
         public int Waiting;
-        T Wait<T>(T value) { Interlocked.Increment(ref Waiting); release.Wait(); return value; }
+        // Set as the first call enters the store: the record's queue has reached it.
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        T Wait<T>(T value) { Interlocked.Increment(ref Waiting); Entered.TrySetResult(); release.Wait(); return value; }
         public SwitchEntry? Read() => Wait<SwitchEntry?>(null);
         public bool Write(SwitchEntry entry) => Wait(true);
         public bool Append(SwitchEntry entry) => Wait(true);
@@ -304,6 +306,9 @@ public sealed class HostSwitchTests : IDisposable
             h.Closed();
             return h;
         }).WaitAsync(Prompt);
+        // The read is under way before the host leaves: otherwise it could start after Exited and never enter (#10804 review).
+        using var patience = new CancellationTokenSource(Prompt);
+        await stuck.Entered.Task.WaitAsync(patience.Token);
 
         var leaving = System.Diagnostics.Stopwatch.StartNew();
         await Task.Run(host.Exited).WaitAsync(Prompt);
