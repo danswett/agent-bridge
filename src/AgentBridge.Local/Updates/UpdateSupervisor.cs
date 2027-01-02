@@ -58,8 +58,9 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
                 var now = time.GetUtcNow();
                 if (to.To == state!.Current && outcome.State.FailedProofsOf(to.To.Version, now) > state.FailedProofsOf(to.To.Version, now)) { Recheck(to.To, outcome.State); }
                 // A folder whose kept verification no longer holds loses it, so the next look prepares it instead of
-                // planning the same switch again (#10811).
-                if (outcome.Result == SwitchResult.Unverified) { Recheck(to.To, outcome.State); }
+                // planning the same switch again (#10811). Always checked afresh: a refused pin counts no failure, so the
+                // memo of the last one checked would skip it on every look (Q44 on #10813).
+                if (outcome.Result == SwitchResult.Unverified) { Recheck(to.To, outcome.State, afresh: true); }
                 break;
             case Step.Nothing nothing:
                 log($"supervisor: {nothing.Why}");
@@ -71,10 +72,10 @@ public sealed class UpdateSupervisor(string root, IHostProcesses hosts, Func<Can
     // The look trusts a kept verification; a current whose host failed is checked against it again, and a payload that no
     // longer matches loses it, so the next look prepares the folder instead of starting it again (#10783). Once per
     // counted failure: a start refused again under the same hold is not hashed again.
-    void Recheck(VersionRef current, InstallState counted)
+    void Recheck(VersionRef current, InstallState counted, bool afresh = false)
     {
         var failure = counted.FailedProofs.FirstOrDefault(p => p.Version == current.Version);
-        if (failure is not null && InstallStateFile.Rechecked(root, current, failure)) { return; }
+        if (!afresh && failure is not null && InstallStateFile.Rechecked(root, current, failure)) { return; }
         var verifies = InstallStateFile.Reverify(root, current);
         // Marked only once nothing is left to do for this failure: a verification that could not be removed is tried again.
         var done = verifies == true || verifies == false && InstallStateFile.ForgetVerification(root, current);

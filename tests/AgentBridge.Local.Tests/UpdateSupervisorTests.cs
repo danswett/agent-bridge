@@ -255,6 +255,33 @@ public sealed class UpdateSupervisorTests : IDisposable
         Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
     }
 
+    // Q44 on #10813: a release checked once for a counted failure (rechecked.txt names it) and damaged since. Its refused
+    // pin counts nothing, so that memo would skip the check for ever and the same switch be planned and refused each look.
+    [Fact]
+    public void A_refused_pin_checks_the_folder_again_even_when_its_last_failure_was_already_checked()
+    {
+        Verified(Works);
+        Payload(Broken);
+        var failure = new FailedProof(Broken.Version, 1, new DateTimeOffset(2026, 12, 18, 11, 0, 0, TimeSpan.Zero));   // an hour before the fake clock
+        var before = InstallStateFile.Write(root, null, new(Works, null, null, 0, [failure])).Written!;
+        InstallStateFile.MarkRechecked(root, Broken, failure);
+        File.WriteAllText(Path.Combine(root, Broken.Folder, "lib", "host.dll"), "the hosT");
+        var machine = new FakeHostProcesses(before);
+        var old = machine.Run("default", Works);
+        machine.FailsVerification.Add(Broken.Version);
+        var stateFile = Path.Combine(root, InstallStateFile.FileName);
+        var written = File.ReadAllBytes(stateFile);
+        Step Look() => machine.Pump(new UpdateSupervisor(root, machine,
+            _ => Task.FromResult(new UpdateSupervisor.Seen(["default"], [.. machine.AliveNow.Select(p => p.Seen)], Broken)),
+            machine.Time, _ => { }) { Calls = machine.Calls.Run }.LookAsync());
+
+        Assert.IsType<Step.Switch>(Look());
+        Assert.Equal(written, File.ReadAllBytes(stateFile));
+        Assert.False(File.Exists(Path.Combine(root, Broken.Folder) + ".verified.json"));
+        Assert.Equal(new Step.Prepare(Broken), Look());
+        Assert.Equal(old, Assert.Single(machine.AliveNow).Seen);
+    }
+
     // Q36 on #10399: 255 orphan folders listed first hid current's, and the look wrote a return to 0.1.3.
     [Fact]
     public void A_look_over_more_version_folders_than_it_reads_decides_nothing_and_leaves_the_record()
