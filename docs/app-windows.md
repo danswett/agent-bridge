@@ -1550,6 +1550,24 @@ clock went back in between the phase reads `?`, never a negative time:
 switch: host away 0.7 s (hand-over 0.4 of 3: ask->stop ?, stop->exit ?; exit->start 0.0, start->pipe ?, pipe->stores ?, start->proof 0.7 of 20; relay ?; keepers ?/? by ?; sessions ?/?) 0.1.4 -> 0.1.5 cause=update by=supervisor layout=? arch=?
 ```
 
+**The host's own record.** A restart from Settings, a stop or a crash is no switch the
+supervisor makes, so the host keeps its own record of every stop and start beside the
+supervisor's: `host-switch.<profile>.host.json` (dots as `~`) and its `.history.json`
+(`HostSwitch`). Whoever leaves writes it and whoever comes back completes it. Leaving:
+`asked` (who and why: `cause=` `update`, `restart`, `stop` or `unknown`, and `by=`; an ask
+while another stop holds its fence is not its cause, and a fence given back takes its ask
+with it), `closed` (the stop committed, or for an update's stop the fence it took before
+suspending the keepers, with the keepers and sessions counted then), `exited` (its last
+act). Coming back: `started` (the process's own start, wall clock), `pipe`, `stores`,
+`relay`, `keeper1` and `keepers` (the first headless keeper registered again, and the last
+of those that did within 60 s). *Host away* is `exited` to the later of `pipe` and
+`stores`, as above. A host that starts and never serves does not restart the clock. One
+line per completed switch in `host.log`. A call notes the time and returns; the record is
+read and written, and every line logged, on the pool behind the caller, never under the
+measurement's lock. The one wait is the last write before the process ends, 250 ms at
+most; a write still queued after it is dropped, so it never lands over the next host's
+record. Nothing in the product creates a `HostSwitch` yet.
+
 ### Releases and updates: every merge to main is a pre-release
 
 **Planned change (owner decision, Nov 23, as Eng R8b ruled; proposed, not yet built).** Main is green on build and test only.
