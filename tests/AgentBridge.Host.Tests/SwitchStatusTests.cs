@@ -98,7 +98,8 @@ public sealed class SwitchStatusTests
     [InlineData("        switches.Asked(\"stop\", by);")]
     [InlineData("        void Tell() { if (!told && switches is not null) { told = true; switches.Asked(\"update\", by); switches.Held(); } }")]
     [InlineData("            suspend is null ? null : async (held, ct) => { Tell(); return await suspend(held, ct); }, cancellation);")]
-    [InlineData("        if (fence is null) { if (told) { switches!.Released(); } return null; }")]
+    [InlineData("        finally { if (fence is null && told) { switches!.Released(); } }")]
+    [InlineData("        switches.Asked(\"stop\", by);\n        switches.Held();")]
     [InlineData("        return switches is null ? fence : new Released(() => { switches.Released(); fence.Dispose(); });")]
     [InlineData("switches is null ? PrepareStop : () => MeasuredStop(\"console\"),")]
     [InlineData("            () => { switches?.Closed(); stop.Cancel(); }, Log);")]
@@ -121,6 +122,6 @@ public sealed class SwitchStatusTests
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
 
-        Assert.Contains(line, File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")));
+        Assert.Contains(line, File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n"));
     }
 }

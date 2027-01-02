@@ -618,12 +618,14 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    // The measurement is told of a stop only once it is admitted (the fence held), and told again when it is given back.
+    // The measurement is told of a stop only once it is admitted, with its fence held (so a restart waiting behind it is
+    // not its cause, #10806 review), and told again when it is given back.
     async Task<IDisposable?> MeasuredStop(string by)
     {
         if (await PrepareStop() is not { } fence) { return null; }
         if (switches is null) { return fence; }
         switches.Asked("stop", by);
+        switches.Held();
         return new Released(() => { switches.Released(); fence.Dispose(); });
     }
     // An update's stop suspends the headless keepers (HeadlessLauncher.SuspendForUpdateAsync, #9043): an unattended one only when none is in a
@@ -638,9 +640,15 @@ async Task<int> ServeAsync(HostHandover handover)
         var told = false;
         void Tell() { if (!told && switches is not null) { told = true; switches.Asked("update", by); switches.Held(); } }
         var suspend = suspendKeepers;
-        var fence = await plannedStops.PrepareUpdateStopAsync(turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, overTurns, ct) : null,
-            suspend is null ? null : async (held, ct) => { Tell(); return await suspend(held, ct); }, cancellation);
-        if (fence is null) { if (told) { switches!.Released(); } return null; }
+        IDisposable? fence = null;
+        // Refused, or the suspension threw: a stop the measurement was told of is given back, not left as a stale ask (#10806 review).
+        try
+        {
+            fence = await plannedStops.PrepareUpdateStopAsync(turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, overTurns, ct) : null,
+                suspend is null ? null : async (held, ct) => { Tell(); return await suspend(held, ct); }, cancellation);
+        }
+        finally { if (fence is null && told) { switches!.Released(); } }
+        if (fence is null) { return null; }
         Tell();
         return switches is null ? fence : new Released(() => { switches.Released(); fence.Dispose(); });
     }
