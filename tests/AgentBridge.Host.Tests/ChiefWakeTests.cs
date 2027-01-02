@@ -158,6 +158,9 @@ public sealed class ChiefWakeTests : IDisposable
             Assert.Contains("agents.chiefWake", s.Agents.ChiefWakeProblem);
         }
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.chiefWake", "4"], folder, TextWriter.Null, TextWriter.Null));
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "version": 1, "agents": { "chiefWake": 4 } }""");
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "false"], folder, TextWriter.Null, TextWriter.Null));
+        Assert.False(HostSettings.Load(folder).Settings.Agents.HeadlessCopilot);
         Seat(Chief);
         var wake = Wake();
         wake.Problem = () => "agents.chiefWake is not 0 or a whole number from 5 to 120; the Chief wake is off";

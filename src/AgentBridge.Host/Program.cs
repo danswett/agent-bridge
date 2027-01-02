@@ -942,7 +942,8 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         try
         {
-            return ChiefWake.HostMailPending(Owned(to), hostInbox.OrCreate() is { } store ? () => store.Outcome(request)?.Receipt : null,
+            return Owned(to) ? ChiefWake.HostMailPending(true, hostInbox.OrCreate() is { } store ? () => store.Outcome(request)?.Receipt : null, () => null)
+                : ChiefWake.HostMailPending(false, null,
                 () => laneComposition?.Status(request, to, hostSender));
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }

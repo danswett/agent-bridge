@@ -239,12 +239,13 @@ public static class ConfigCommands
         root["version"] ??= HostSettings.Version;
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var (settings, problem) = HostSettings.Parse(text, path);
+        // A bad agents.chiefWake turns only the wake off, so it refuses only a change to that key, never an unrelated one (#10771).
         // #8629: a retention value already invalid in the file (serve ignores it, as before) is warned about, not a reason to refuse an
         // unrelated change; one this change introduces, or one under the key it sets, is refused.
         var already = key is not null && File.Exists(path) ? Retention(File.ReadAllText(path)) : [];
         kept = settings.Launch.RetentionWarnings
             .Where(w => already.Contains(w) && !w.StartsWith(key + " ", StringComparison.Ordinal)).ToList();
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).Concat(settings.Agents.ChiefWakeProblem is { } wake ? [wake] : []).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).Concat(key == "agents.chiefWake" && settings.Agents.ChiefWakeProblem is { } wake ? [wake] : []).ToList();
         if (problems.Count == 0) { return text; }
         error.WriteLine("Not written: " + string.Join("; ", problems));
         return null;
