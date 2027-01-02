@@ -137,6 +137,25 @@ public sealed class HostProofTests : IDisposable
         Assert.All(new[] { ".work", "trailing." }, p => Assert.True(InstallStateFile.WriteProof(root, Said(profile: p))));
     }
 
+    // #10807: a dot is legal in a profile name, so "x.history"'s file named host-proof.x.history.json, the name a file
+    // kept beside x's report with a ".history" suffix takes. No profile's name may be another's name with a suffix.
+    [Theory]
+    [InlineData("x", "x.history")]
+    [InlineData("x", "x.host")]
+    [InlineData("x.host", "x.host.exit")]
+    public void No_profile_names_the_file_of_another_or_a_file_kept_beside_it(string profile, string dotted)
+    {
+        var path = InstallStateFile.ProofPath(root, profile)!;
+        var suffix = dotted[profile.Length..];
+        Assert.NotEqual(Path.ChangeExtension(path, null) + suffix + ".json", InstallStateFile.ProofPath(root, dotted), StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(InstallStateFile.ProfilePath(root, "host-proof", profile, suffix), InstallStateFile.ProofPath(root, dotted), StringComparer.OrdinalIgnoreCase);
+
+        Assert.True(InstallStateFile.WriteProof(root, Said(profile: profile)));
+        Assert.True(InstallStateFile.WriteProof(root, Said(profile: dotted) with { Pid = 5000 }));
+        Assert.Equal(4120, InstallStateFile.ReadProof(root, Seen(profile))!.Pid);
+        Assert.Equal(5000, InstallStateFile.ReadProof(root, Seen(dotted, pid: 5000))!.Pid);
+    }
+
     // A file an earlier host of the profile left (it may well have been serving) is not the running host's proof: the read
     // is bound to the pid and the start the supervisor sees, and one that names no process is no one's.
     [Fact]
