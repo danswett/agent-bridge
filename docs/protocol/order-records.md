@@ -24,7 +24,7 @@ reopening records, and a socket tagged pending is always refused.
 
 | Kind | Id | Holds | Written |
 |---|---|---|---|
-| `order` | `yours` (Your order); a named order is `o-` and 16 lowercase hex characters (later, at most 8) | the order record (§3) | rarely, coalesced |
+| `order` | `p1` (Your order; earlier drafts said `yours`); a named order is `o-` and 16 lowercase hex characters (later, at most 8) | the order record (§3) | rarely, coalesced |
 | `marker` | `all` | the marker record (§4) | in batches |
 
 A relay name is `records/<account>/<kind>/<id>`; the id is `[a-z0-9-]`, at most 32 characters. This
