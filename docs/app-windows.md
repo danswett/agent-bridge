@@ -1464,7 +1464,7 @@ removed (#8411).
   presses of each kind from a device in ten minutes ([v1-update.md](protocol/v1-update.md#how-often)). The host
   takes these presses only through the relay, only from a device listed as a person's (`pwa` or
   `app`, never a machine), and none on a read-only machine (`delivery.readOnly`, or
-  agent-ha-bridge running, G5): those rules are #112's for Home Assistant's Install button.
+  agent-ha-bridge running, G5): those rules were #112's for Home Assistant's Install button, since removed (#8411).
   Package acquisition keeps its accepted release, source fingerprint, checksum and retry attempt
   in `updateDownloadTarget` before downloading; preferences replace atomically, and a failed intent
   write starts no download. Restart retains the ten-minute exponential hold (capped at four hours),
@@ -1534,8 +1534,8 @@ app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's j
 select (docs only, say) builds and publishes nothing. Installed copies include pre-releases by
 default and download them in the background, then wait for the person's **Restart to update**
 (Updates in the background, above); Settings, **Check for updates** and **Restart to update**,
-downloads and installs at once, as does the Home Assistant
-connector's Install button on a machine the dashboard drives.
+downloads and installs at once. The Home Assistant connector's Install button did too, on a
+machine the dashboard drove; it is removed (#8411), and the host installs nothing itself.
 
 * **Version** `0.1.<CI run number>`. The number is the CI workflow's own count, shared by pull
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.
