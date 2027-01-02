@@ -26,5 +26,5 @@ public sealed class LauncherExits(string path, TimeProvider time)
     // profile (a shadow run shares the profile and never stopped the serving host, #9221 item 2). Null elsewhere.
     public static LauncherExits? For(string payload, string? profile, bool serves, TimeProvider time) =>
         serves && profile is not null && UpdateOwner.RootOf(payload) is { } root && UpdateOwner.Supervisor(root)
-        && InstallStateFile.SwitchPath(root, profile, byHost: true) is { } path ? new(path, time) : null;
+        && InstallStateFile.ProfilePath(root, "host-switch", profile, ".host") is { } path ? new(path, time) : null;
 }
