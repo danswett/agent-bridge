@@ -470,8 +470,8 @@ public sealed class HostControl
             case AgentBridge.Local.Updates.HostUpdateOps.HandOver:
                 // #8403: answered at once and never refused (SupervisorHandOver): no fence, latch, turn or earlier ask is consulted.
                 // Null, where the installation is not the supervisor's, is the "unknown op" a host from before this op answers.
-                return HandOver?.Accept() is { } leaving
-                    ? new ChannelReply(leaving, asker => { _ = HandOver.LeaveAsync(); return Task.CompletedTask; }, RunsIfUnsent: true) : null;
+                return HandOver is { } handOver && handOver.Accept() is { } leaving
+                    ? new ChannelReply(leaving, asker => { _ = handOver.LeaveAsync(); return Task.CompletedTask; }, RunsIfUnsent: true) : null;
             default:
                 return null;
         }
