@@ -247,6 +247,8 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             var mark = await marks.BeginAsync(processId).ConfigureAwait(false);
+            // Q43: cancelled while marking, no worker starts and the mark goes; failed as WorkerInjector fails a pre-start cancel.
+            if (cancellationToken.IsCancellationRequested) { marks.End(mark); throw new InjectorWorkerException(new OperationCanceledException(cancellationToken), Task.CompletedTask); }
             InjectionResult result;
             try { result = await inner.InjectAsync(processId, plan, cancellationToken).ConfigureAwait(false); }
             catch (InjectorWorkerException e) { marks.End(mark, e.Exited); throw; } // any other: whether a worker types on is not known

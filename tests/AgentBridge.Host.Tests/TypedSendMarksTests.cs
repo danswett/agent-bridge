@@ -48,15 +48,17 @@ public sealed class TypedSendMarksTests : IDisposable
         Assert.Empty(logged);
     }
 
-    [Fact]
-    public async Task A_send_whose_worker_fails_is_unmarked_too_and_fails_as_it_did()
+    // Q43: cancelled before its worker starts (here, while its mark is written), a send types nothing, so its mark goes.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_send_whose_worker_fails_or_that_is_cancelled_before_it_starts_is_unmarked(bool cancelled)
     {
-        var marks = Marks();
+        var (marks, typed) = (Marks(), 0);
         var failed = new InjectorWorkerException(new IOException("worker"), Task.CompletedTask);
+        var thrown = await Assert.ThrowsAsync<InjectorWorkerException>(() => marks.Over(new Typist(() => { typed++; throw failed; })).InjectAsync(7, Keys(), new(cancelled)));
 
-        var thrown = await Assert.ThrowsAsync<InjectorWorkerException>(() => marks.Over(new Typist(() => throw failed)).InjectAsync(7, Keys()));
-
-        Assert.Same(failed, thrown);
+        Assert.Equal((cancelled ? 0 : 1, !cancelled), (typed, ReferenceEquals(failed, thrown)));
         await Settled(marks);
         Assert.False(File.Exists(Mark));
     }
