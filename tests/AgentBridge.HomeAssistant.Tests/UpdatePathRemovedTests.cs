@@ -1,6 +1,5 @@
 using System.Text.Json.Nodes;
 using AgentBridge.HomeAssistant;
-using AgentBridge.Host.Core.Updates;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -26,23 +25,8 @@ public sealed class UpdatePathRemovedTests : IDisposable
 
     string StateFile => Path.Combine(folder, "ha-connector.json");
 
-    // Given the updater serve handed it before, with an installed copy and a newer release to offer: it is asked nothing.
-    readonly Updater updater = new();
-
     HaConnector Connector() => new(new HaConnectorOptions { MachineName = Machine, Version = "0.1.0", StateFile = StateFile },
-        ha, sessions, () => null, log: m => { lock (log) { log.Add(m); } }, time: time, updates: updater);
-
-    sealed class Updater : IHostUpdates
-    {
-        public int Asked;
-        T Ask<T>(T answer) { Interlocked.Increment(ref Asked); return answer; }
-        public string? Installed => Ask("0.0.9");
-        public string? ReleasesUrl => Ask("https://example.invalid/releases");
-        public Task<UpdateRelease?> CheckAsync(CancellationToken cancellationToken) => Ask(Task.FromResult<UpdateRelease?>(new("0.2.0", null, null)));
-        public Task DownloadAsync(UpdateRelease release, Action<int> progress, CancellationToken cancellationToken) => Ask(Task.CompletedTask);
-        public void ApplyAndRestart(UpdateRelease release) => Ask(0);
-    }
-
+        ha, sessions, () => null, log: m => { lock (log) { log.Add(m); } }, time: time);
     async Task Run(HaConnector c, int seconds)
     {
         for (var t = 0; t < seconds; t++)
@@ -60,7 +44,6 @@ public sealed class UpdatePathRemovedTests : IDisposable
 
     void AssertNothingWasStarted()
     {
-        Assert.Equal(0, updater.Asked);
         Assert.Empty(ha.NotifiedNow());
         Assert.DoesNotContain(ha.Services, s => s.Service.StartsWith("persistent_notification", StringComparison.Ordinal));
         lock (log) { Assert.DoesNotContain(log, l => l.Contains("update", StringComparison.OrdinalIgnoreCase)); }

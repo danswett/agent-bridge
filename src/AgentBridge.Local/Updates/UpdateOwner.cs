@@ -31,9 +31,11 @@ public static class UpdateOwner
             using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 4 });
             return document.RootElement.ValueKind == JsonValueKind.Object
                 && document.RootElement.TryGetProperty("Owner", out var owner) && owner.ValueKind == JsonValueKind.String
-                && owner.GetString() == "supervisor";
+                && owner.ValueEquals("supervisor");
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+        // InvalidOperationException: a string that is not valid UTF-16 (a lone \uD800) cannot be compared; it is not "supervisor",
+        // and the launcher that asks must not end on it (#10805 review).
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException
             or NotSupportedException or System.Security.SecurityException)
         { return false; }
     }

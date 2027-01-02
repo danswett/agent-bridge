@@ -81,7 +81,10 @@ public static class Reconcile
         }
 
         Step.Nothing? left = null;
-        foreach (var profile in seen.Profiles)
+        // A record holds no more owed proofs than MostOwedProofs: full, a repair that would owe one more cannot be
+        // written, so a profile that already owes one is looked at first, and its proof makes room (#10782).
+        var full = (state.Unproven?.Count ?? 0) >= InstallStateFile.MostOwedProofs;
+        foreach (var profile in full ? seen.Profiles.OrderBy(p => state.Owes(p) ? 0 : 1) : seen.Profiles.AsEnumerable())
         {
             var host = Host(seen, profile);
             if (host is not null && SameFolder(host.Folder, current.Folder))
