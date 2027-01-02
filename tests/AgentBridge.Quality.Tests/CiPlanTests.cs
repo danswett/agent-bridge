@@ -11,8 +11,9 @@ public class CiPlanTests
           plan:
             outputs:
               whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
+              release-skip: ${{ vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]' }}
               suites: ${{ steps.select.outputs.suites }}
-              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (contains(fromJSON(vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]'), 'product-x64') && (inputs.release == 'train' && '[]' || '["windows-11-arm"]') || (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
               product: ${{ steps.select.outputs.product }}
               ha-integration: ${{ steps.select.outputs.ha-integration }}
               app: ${{ steps.select.outputs.app }}
@@ -23,7 +24,7 @@ public class CiPlanTests
                   JOBS: product ha-integration app
           product:
             needs: plan
-            if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true'
+            if: (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true') && needs.plan.outputs.product-os != '[]'
             strategy:
               matrix:
                 os: ${{ fromJSON(needs.plan.outputs.product-os) }}
@@ -383,10 +384,25 @@ public class CiPlanTests
         Assert.Equal(["ci.yml delivery job relay-image-sarif must need exactly [product]"], problems);
     }
 
+    // A release leaves its x64 product shards to R0's evidence (design 3.10 E2) only behind the switch, only for the product-x64
+    // family, and product is then skipped, never given an empty matrix.
+    [Fact]
+    public void A_releases_R0_evidence_reaches_product_only_through_the_switch_and_skips_it()
+    {
+        const string Skip = "vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]'";
+        Assert.Equal(["ci.yml plan's output release-skip is ${{ steps.release-evidence.outputs.release-skip || '[]' }}, not ${{ " + Skip + " }}"],
+            Check(Wired.Replace("release-skip: ${{ vars.AB_CI_RELEASE_SKIP == 'true' && ", "release-skip: ${{ ")));
+        Assert.Equal(["ci.yml plan has no output release-skip"], Check(Wired.Replace("release-skip: ${{ " + Skip, "skipped: ${{ " + Skip)));
+        Assert.Single(Check(Wired.Replace("fromJSON(" + Skip + "), 'product-x64')", "fromJSON(steps.release-evidence.outputs.release-skip), 'product-x64')")), p => p.StartsWith("ci.yml plan's output product-os isn't ", StringComparison.Ordinal));
+        Assert.Single(Check(Wired.Replace("inputs.release == 'train' && '[]' || '[\"windows-11-arm\"]'", "'[]'")), p => p.StartsWith("ci.yml plan's output product-os isn't ", StringComparison.Ordinal));
+        Assert.Equal(["ci.yml job product is gated on the plan, but its if: isn't exactly: (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true') && needs.plan.outputs.product-os != '[]'"],
+            Check(Wired.Replace(" && needs.plan.outputs.product-os != '[]'", "")));
+    }
+
     [Fact]
     public void Products_runners_are_pinned_so_only_the_schedule_and_a_run_by_hand_get_every_os()
     {
-        const string Expected = "${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '[\"ubuntu-latest\",\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]') || steps.select.outputs.product-os }}";
+        const string Expected = "${{ steps.whole-ring.outputs.whole-ring == 'true' && (contains(fromJSON(vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]'), 'product-x64') && (inputs.release == 'train' && '[]' || '[\"windows-11-arm\"]') || (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '[\"ubuntu-latest\",\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]') || steps.select.outputs.product-os }}";
         Assert.Equal([$"ci.yml plan's output product-os isn't {Expected}"],
             Check(Wired.Replace("|| '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]')", "|| '[\"ubuntu-latest\"]')")));
         // A pull request's, a main push's and the release train's whole ring leave windows-11-arm to the schedule (#6331 R2).
@@ -531,6 +547,13 @@ public class CiPlanTests
     [InlineData("plan=failure;runner-pool=success;product=skipped;product-complete=success;light-node=skipped", "", "", "failed or cancelled: plan")]
     [InlineData(Every, "whole-ring=false;product=true", "", "the plan gave no true or false for: light-node")]
     [InlineData(Every, "whole-ring=yes;product=true;light-node=true", "", "the plan gave no true or false for: whole-ring")]
+    // A release that left its x64 shards to R0's evidence and planned no product leg: product is skipped by plan. Only then:
+    // not with a leg planned, not without the evidence, and never for another job.
+    [InlineData("plan=success;runner-pool=success;product=skipped;product-complete=success;light-node=success", "whole-ring=true;product=false;light-node=false;product-os=[];release-skip=[\"product-x64\",\"light-node\"]", "", "")]
+    [InlineData("plan=success;runner-pool=success;product=skipped;product-complete=success;light-node=skipped", "whole-ring=true;product=false;light-node=false;product-os=[];release-skip=[\"product-x64\",\"light-node\"]", "", "selected but did not succeed: light-node (skipped)")]
+    [InlineData("plan=success;runner-pool=success;product=skipped;product-complete=success;light-node=success", "whole-ring=true;product=false;light-node=false;product-os=[\"windows-11-arm\"];release-skip=[\"product-x64\"]", "", "selected but did not succeed: product (skipped)")]
+    [InlineData("plan=success;runner-pool=success;product=skipped;product-complete=success;light-node=success", "whole-ring=true;product=false;light-node=false;product-os=[];release-skip=[]", "", "selected but did not succeed: product (skipped)")]
+    [InlineData("plan=success;runner-pool=success;product=failure;product-complete=success;light-node=success", "whole-ring=true;product=false;light-node=false;product-os=[];release-skip=[\"product-x64\"]", "", "failed or cancelled: product")]
     [InlineData("plan=success;runner-pool=success;product=success;product-complete=success;light-node=skipped", Planned, "", "selected but did not succeed: light-node (skipped)")]
     // Only runner-pool's own if skips it (static main-push admission, #7498); its failure still fails.
     [InlineData("plan=success;runner-pool=skipped;product=success;product-complete=success;light-node=success", Planned, "", "")]
