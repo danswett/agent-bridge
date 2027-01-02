@@ -195,7 +195,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
                 (now, done, pending, pendingDone) = (pending, pendingDone!, null, null);
             }
             try { Write(now); }
-            catch (Exception e) when (e is not OutOfMemoryException) { SayOnce("write " + e.GetType().Name, $"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
+            catch (Exception e) when (e is not OutOfMemoryException) { SayLater("write " + e.GetType().Name, $"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
             finally { done.TrySetResult(); }
         }
     }
@@ -210,7 +210,7 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
             File.WriteAllBytes(path + ".tmp", JsonSerializer.SerializeToUtf8Bytes(new Marks(now), ProtocolJson.Options));
             File.Move(path + ".tmp", path, overwrite: true);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { SayOnce("write " + e.GetType().Name, $"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { SayLater("write " + e.GetType().Name, $"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
     }
 
     void Remove()
@@ -242,17 +242,12 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
     }
 
     // Nothing is started for a reason already said.
+    // Copilot on #10798: every reason, a failed write's included, is said off the caller, so a log that hangs holds nothing.
     void SayLater(string reason, string message)
     {
         // Reserved before the task is queued (Copilot on #10798), so a burst queues one task per reason, not one per call.
         lock (sync) { if (!said.Add(reason)) { return; } }
         Track(Task.Run(() => Say(message)));
-    }
-
-    void SayOnce(string reason, string message)
-    {
-        lock (sync) { if (!said.Add(reason)) { return; } }
-        Say(message);
     }
 
     void Say(string message)

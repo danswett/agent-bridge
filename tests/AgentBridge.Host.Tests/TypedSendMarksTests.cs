@@ -341,6 +341,23 @@ public sealed class TypedSendMarksTests : IDisposable
         release.Set();
     }
 
+    // Copilot on #10798: a write failure is said off the writer, so a log that hangs after it does not stop later marks.
+    [Fact]
+    public async Task A_log_that_hangs_after_a_failed_write_does_not_stop_later_marks()
+    {
+        using var release = new ManualResetEventSlim();
+        logging = () => release.Wait(Patience);
+        var writes = 0;
+        var marks = Marks(writing: () => { if (Interlocked.Increment(ref writes) == 1) { throw new IOException("disk"); } });
+        string? seen = null;
+
+        await Sent(marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")))).InjectAsync(7, Keys()));
+        // No clock advance: the second mark must be written, not timed out.
+        await (marks.Over(new Typist(() => { seen = File.Exists(Mark) ? File.ReadAllText(Mark) : null; return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")); })).InjectAsync(9, Keys())).WaitAsync(Patience);
+
+        Assert.Contains("\"pid\":9", seen);
+        release.Set();
+    }
     [Fact]
     public async Task Reading_a_screen_or_sizing_a_console_marks_nothing()
     {
