@@ -4,7 +4,10 @@ public struct BridgeSession: Identifiable, Sendable, Equatable {
     public let id: String
     public let agent: String
     public let status: String
-    public let title: String
+    public let originalTitle: String
+    public let displayTitle: String?
+    public var title: String { displayTitle ?? originalTitle }
+
     public let cwd: String?
     public let repository: String?
     public let branch: String?
@@ -25,7 +28,8 @@ public struct BridgeSession: Identifiable, Sendable, Equatable {
         let status = json["status"]?.string ?? "idle"
         self.status = ["working", "waiting", "idle", "ending"].contains(status) ? status : "idle"
         cwd = json["cwd"]?.string
-        title = [json["title"]?.string, cwd, id].compactMap(\.self).first { !$0.isEmpty } ?? id
+        originalTitle = [json["title"]?.string, cwd, id].compactMap(\.self).first { !$0.isEmpty } ?? id
+        displayTitle = SessionTitle.read(json["displayTitle"])
         repository = json["repository"]?.string
         branch = json["branch"]?.string
         model = json["model"]?.string
