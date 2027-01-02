@@ -103,7 +103,7 @@ public sealed class UpdateSupervisorTests : IDisposable
         var bytes = "the host"u8.ToArray();
         File.WriteAllBytes(Path.Combine(folder, "lib", "host.dll"), bytes);
         string Target(string? manifest) => $$"""{"Slot":{"RelativePath":"{{version.Folder}}","Version":"{{version.Version}}","Digest":{"Algorithm":"SHA256","Hex":"{{version.PackageSha256}}"}{{(manifest is null ? "" : $",\"ManifestIdentity\":\"{manifest}\"")}}},"Package":"packages/p.nupkg"}""";
-        if (damage.Contains("drifted")) { File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{Target("renamed")}},"Generation":1}"""); }
+        if (damage.Contains("pointer")) { File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{Target(damage.Contains("drifted") ? "renamed" : "m")}},"Generation":1}"""); }
         File.WriteAllText(folder + ".verified.json", $$"""
             {"Target":{{Target(damage.Contains("manifest") ? null : "m")}},"PackageLength":7,
             "Files":[{"Name":"lib/host.dll","Length":{{bytes.Length}},"Sha256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}"}],
@@ -150,11 +150,14 @@ public sealed class UpdateSupervisorTests : IDisposable
     }
 
     // Checked again, a payload that still matches keeps its verification: a host that fails for another reason is not
-    // a reason to download the release again.
-    [Fact]
-    public void A_current_whose_host_fails_but_whose_payload_still_matches_keeps_its_verification()
+    // a reason to download the release again. Nor is a lost package, when the pointer vouches for the verification: a
+    // launch starts from it then.
+    [Theory]
+    [InlineData("")]
+    [InlineData("the package is gone, and the pointer names the kept target")]
+    public void A_current_whose_host_fails_but_whose_payload_still_matches_keeps_its_verification(string damage)
     {
-        Payload(Works);
+        Payload(Works, damage);
         var machine = OnlyWorks(held: false);
 
         Assert.IsType<Step.Switch>(Look(machine));
