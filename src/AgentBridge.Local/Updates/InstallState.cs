@@ -134,6 +134,10 @@ public static partial class InstallStateFile
     // Far above any real record (three references and a few counts), and small enough to read on every look.
     public const int Limit = 64 * 1024;
     internal const int MostFailedProofs = 32;
+    // Read takes back no more owed proofs than this, so Write refuses a record with more rather than write one whose
+    // last debt the next look would drop (and whose read-back would no longer match what Write returned, #10778).
+    // Refused, the switch that wanted the 33rd stops before touching a host.
+    internal const int MostOwedProofs = 32;
 
     // Never throws. Members this release does not know are ignored; a record that cannot be used says why.
     public static StateResult Read(string root)
@@ -197,7 +201,7 @@ public static partial class InstallStateFile
     static string[] Owed(JsonElement json) => !json.TryGetProperty("Unproven", out var member) ? []
         : member.ValueKind == JsonValueKind.String ? [.. new[] { member.GetString()! }.Where(p => p.Length > 0)]
         : member.ValueKind == JsonValueKind.Array ? [.. member.EnumerateArray().Where(p => p.ValueKind == JsonValueKind.String && p.GetString()!.Length > 0)
-            .Select(p => p.GetString()!).Distinct().Take(MostFailedProofs)] : [];
+            .Select(p => p.GetString()!).Distinct().Take(MostOwedProofs)] : [];
 
     // Tests swap the file between the path's look and the open.
     internal static readonly AsyncLocal<Action<string>?> BeforeOpen = new();
@@ -269,6 +273,9 @@ public static partial class InstallStateFile
             var path = Path.Combine(root, FileName);
             staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
             if (!next.Current.Valid || next.Previous is { Valid: false } || next.Pending is { Valid: false }) { return (null, "the next record names a version that cannot be used"); }
+            // Owed proofs as Read will take them back: named, each once, and no more than it reads.
+            string[] debts = [.. (next.Unproven ?? []).Where(p => p is { Length: > 0 }).Distinct()];
+            if (debts.Length > MostOwedProofs) { return (null, $"the next record owes more proofs than a record holds ({MostOwedProofs})"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
             using var writer = Lock(root);
             if (writer is null) { return (null, "another writer holds the record"); }
@@ -284,7 +291,7 @@ public static partial class InstallStateFile
                 if (proofs.Count == MostFailedProofs) { break; }
                 if (p is { Version.Length: > 0, Count: > 0 } && proofs.All(q => q.Version != p.Version)) { proofs.Add(p); }
             }
-            var written = next with { Generation = floor + 1, FailedProofs = [.. proofs] };
+            var written = next with { Generation = floor + 1, FailedProofs = [.. proofs], Unproven = debts };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);

@@ -43,6 +43,15 @@ public sealed class InstallStateTests : IDisposable
         Assert.Equal(["work"], InstallStateFile.Read(root).State!.Unproven!);
     }
     [Fact]
+    public void An_owed_proof_past_what_a_record_reads_back_is_refused_not_written_and_lost()
+    {
+        var full = Written(null, new InstallState(V1) with { Unproven = [.. Enumerable.Range(1, 32).Select(i => $"p{i}")] });
+        Assert.Equal(full, InstallStateFile.Read(root).State);
+        var (written, why) = InstallStateFile.Write(root, full, full with { Unproven = [.. full.Unproven!, "p33"] });
+        Assert.Equal((null, "the next record owes more proofs than a record holds (32)"), (written, why));
+        Assert.Equal(full, InstallStateFile.Read(root).State);
+    }
+    [Fact]
     public void Members_this_release_does_not_know_are_ignored_on_read_and_kept_on_write()
     {
         Written(null, new(V1));
