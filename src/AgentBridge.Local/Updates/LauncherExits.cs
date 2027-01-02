@@ -9,10 +9,15 @@ public sealed class LauncherExits(string path, TimeProvider time)
     readonly Lock gate = new();
     Task chain = Task.CompletedTask;
 
+    // The host's exit when another host already serves the profile (HostSupervisor's contract): it never served, so it
+    // has nothing to tell, and the file another launcher wrote is left as it is (#10805 review).
+    public const int ProfileTaken = 3;
+
     public Task Flushed { get { lock (gate) { return chain; } } }
 
     public void Exited(int code, bool crash)
     {
+        if (code == ProfileTaken && !crash) { return; }
         var exit = new LauncherExit(SwitchRecord.Now(time), code, crash);
         lock (gate) { chain = chain.ContinueWith(_ => SwitchRecord.WriteExit(path, exit), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default); }
     }

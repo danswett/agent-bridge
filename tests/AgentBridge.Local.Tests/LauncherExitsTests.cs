@@ -41,4 +41,21 @@ public sealed class LauncherExitsTests : IDisposable
         Assert.Equal((200, true, seen), (last.Code, last.Crash, last.At.At));
         Assert.Null(SwitchRecord.Read(path));   // never the host's record itself
     }
+
+    // #10805 review: a second launcher whose host found the profile taken (3) ended no host that served, so it leaves
+    // the file as the first launcher wrote it.
+    [Fact]
+    public async Task A_host_that_found_the_profile_taken_does_not_overwrite_the_end_already_told()
+    {
+        var path = InstallStateFile.SwitchPath(root, "default", byHost: true)!;
+        var first = new LauncherExits(path, new FakeClock());
+        first.Exited(unchecked((int)0xE0434352), crash: true);
+        await first.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
+        var second = new LauncherExits(path, new FakeClock());
+
+        second.Exited(LauncherExits.ProfileTaken, crash: false);
+        await second.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal((unchecked((int)0xE0434352), true), (SwitchRecord.ReadExit(path)!.Code, SwitchRecord.ReadExit(path)!.Crash));
+    }
 }
