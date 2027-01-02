@@ -24,6 +24,7 @@ public sealed class SupervisorHostsTests : IDisposable
     readonly HostSeen host;
     readonly List<NativeHostProcesses.Observed> running = [];
     readonly List<ProcessStartInfo> started = [];
+    readonly HashSet<int> elsewhere = [];
     Pipe? pipe;
 
     public SupervisorHostsTests() => host = new("work", 42, Ticks, v2.Version, v2.Folder);
@@ -34,7 +35,7 @@ public sealed class SupervisorHostsTests : IDisposable
     }
 
     SupervisorHosts Hosts() => new(root, new(() => running, (_, _) => true, (_, _) => true, info => { started.Add(info); return (42, Ticks); },
-        (_, _) => pipe is { } p ? Task.FromResult<IClientChannel>(p) : throw new HostNotRunningException("no host")), _ => { });
+        (_, _) => pipe is { } p ? Task.FromResult<IClientChannel>(p) : throw new HostNotRunningException("no host"), elsewhere.Contains), _ => { });
 
     static HostProof Proof(int pid, long start, string profile) =>
         new("1.2.0", $"slots/1.2.0-{Sha}", profile, pid, start, At, true, true, true, true, RelayState.Connected, 0, 0, []);
@@ -71,6 +72,16 @@ public sealed class SupervisorHostsTests : IDisposable
         running.Add(unread switch { "start" => seen with { StartedAt = null }, "image" => seen with { Image = null }, _ => seen });
 
         Assert.Null(Hosts().Running());
+    }
+
+    // An installation is one user's (LocalAppData): a host in another Windows session is not this one's, read or not.
+    [Fact]
+    public void A_host_whose_image_cannot_be_read_in_another_session_is_not_this_installations()
+    {
+        running.AddRange([Seen(10, Path.Combine(root, "current"), "serve"), Seen(20, Path.Combine(root, "current"), "serve") with { Image = null }]);
+        elsewhere.Add(20);
+
+        Assert.Equal([new HostSeen("default", 10, Ticks, null, "current")], Hosts().Running()!);
     }
 
     [Fact]
