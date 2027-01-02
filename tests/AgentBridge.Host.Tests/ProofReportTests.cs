@@ -25,6 +25,7 @@ public sealed class ProofReportTests : IDisposable
     string? fault, throws;
     ManualResetEventSlim? blocked;
     TaskCompletionSource? fresh;
+    IReadOnlyList<CutSend>? cut = [];
 
     public void Dispose() => Directory.Delete(root, recursive: true);
 
@@ -58,7 +59,7 @@ public sealed class ProofReportTests : IDisposable
         KeeperSessions = () => { if (throws == "keepers") { Hold(); throw new IOException("store"); } lock (keepers) { return [.. keepers]; } },
         Relay = () => { (midLook, var run) = (null, midLook); run?.Invoke(); return relay; }, StoreFault = () => fault, Self = () => (4120, 638700000000000000), Time = time,
         Off = call => { if (blocked is null) { call(); return; } Park(call); }, Waiting = wait => waits.Writer.TryWrite(wait),
-        Fresh = _ => { if (freshHolds) { Hold(); } return fresh?.Task ?? Task.CompletedTask; },
+        Fresh = _ => { if (freshHolds) { Hold(); } return fresh?.Task ?? Task.CompletedTask; }, CutSends = () => cut,
     }, m => { lock (logged) { logged.Add(m); } });
 
     // With a read held, Off runs each read on its own thread and returns once it has ended (its answer in, as inline) or
@@ -362,6 +363,20 @@ public sealed class ProofReportTests : IDisposable
         var said = report.Now();
         Assert.Equal((said.Version, said.Folder, said.Pid, said.Started, said.At, true, 2), (read.Version, read.Folder, read.Pid, read.Started, read.At, read.Final, read.Sessions));
         Assert.Equal(["host-proof.default.json", "slots"], Directory.GetFileSystemEntries(root).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+    }
+
+    // #8403: the typed sends the last host was ended in (TypedSendMarks) are in this start's proof, for the supervisor to show.
+    [Fact]
+    public async Task The_sends_the_last_host_was_ended_in_are_in_the_proof_and_its_file()
+    {
+        writes = true;
+        cut = null; // Copilot on #10798: not read yet, so the report does not go final without them
+
+        var report = Report();
+        await RunAsync(report, during: () => cut = [new(7, ["1a2b3c4d"], null)]);
+
+        Assert.Equal(7, Assert.Single(report.Now().CutSends!).Pid);
+        Assert.Equal("1a2b3c4d", Assert.Single(Assert.Single(InstallStateFile.ReadProof(root, Seen)!.CutSends!).Sessions));
     }
 
     // R8 P2 on #8510: a write that fails (the file held open) is tried again at each look, so the supervisor is not left

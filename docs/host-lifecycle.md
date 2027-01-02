@@ -347,8 +347,8 @@ downgrade (#568).
 Unlike #7279's `SwitchHealthReport` (which the old slot switch still uses), it is said on every start and needs no relay.
 It runs on every start, beside it and never in its way: it reads what the host already holds and asks for one discovery
 pass once the host serves (only a pass after that counts), its store reads run off
-its own look, and it looks four times a second until it is final (all three proved and every headless session's keeper
-registered) or for 20 s. `host.proof` answers it at any moment ([local-pipe.md](protocol/local-pipe.md)), and it is also
+its own look, and it looks four times a second until it is final (all three proved, every headless session's keeper
+registered and the last host's typed-send marks read) or for 20 s. `host.proof` answers it at any moment ([local-pipe.md](protocol/local-pipe.md)), and it is also
 written to `host-proof.<profile>.json` in the installation's root, replaced on each change and then left alone. Dark: all
 of this happens only where `update-owner.json` names the supervisor; elsewhere no report runs and `host.proof` answers
 `unknown op`. The host never reads the file, and nothing in the host waits for the report or for the relay.
@@ -372,6 +372,21 @@ it answered. So `SupervisorHandOver` only leaves cleanly in that time:
 - **At 2.5 s** it ends the process with exit code 0 (`TerminateProcess` on Windows), writing nothing first, so a stuck
   log or exit handler cannot keep it and the launcher does not read a crash.
 
+**The typed-send mark** (`TypedSendMarks`, decision D3). A host ended at the deadline writes nothing on its way out, so
+what must survive it is kept continuously. Every typed send, whatever sent it (a reply, an answer, the doorbell,
+`/exit`), is written to `<profile>\typed-sends-in-flight.json` before its injector worker starts and taken out when the
+worker ends, typed or not; a worker whose end is not known keeps its mark. The file is
+`{ "sends": [{ "pid", "sessions": [id], "at" }] }`: at most 16 sends of 4 sessions each (there is one typing slot, so
+seldom more than one), removed when none is in flight; a send past the bound is typed unmarked and that is logged. A
+mark that cannot be written within 250 ms, or whose switch-file or session read hangs, never holds or refuses the send;
+each kind of failure is said once in the log. The next host reads the file once as
+it starts, off the path to serving, removes it, and says for each mark
+`a typed message to session <id> may not have arrived: the host before this one ended while typing it (begun <UTC date
+and time>)`, so an old file does not read as recent; a mark with no time says `begun at a time not known`. The
+report is logged off the read, so a log that hangs neither keeps the file nor holds this host's marks. The same sends are
+in this start's proof (`cutSends` in `host.proof` and its file), for the supervisor to show. "May": the
+worker is a process of its own and can finish after its host has gone. Marks are written and read only where
+`update-owner.json` names the supervisor; they survive the process being ended, not a power cut.
 It runs only where `update-owner.json` in the installation's root names the supervisor, read at each ask; elsewhere the
 op is `unknown op`. Before the supervisor may call it (#8405), #8796 must land: a restart committed just before the ask,
 a legacy `host.stop` already waiting for the fence, a 1 s drain while another stop holds it, and typing workers that
