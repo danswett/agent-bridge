@@ -34,10 +34,13 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     public static bool Owns(string payload) => UpdateOwner.RootOf(payload) is { } root && UpdateOwner.Supervisor(root);
 
     // Null only where the installation is not the supervisor's: the caller then answers as a host without this op.
-    // Never throws, and nothing in it waits.
+    // Never throws, and nothing in it waits. Once accepted, the switch file is not read again (Q43): a host already leaving
+    // answers so, whatever the file says now.
     public HandOverResult? Accept()
     {
-        try { if (!supervisorOwns()) { return null; } }
+        bool leavingAlready;
+        lock (sync) { leavingAlready = accepted is not null; }
+        try { if (!leavingAlready && !supervisorOwns()) { return null; } }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
         bool first;
         TimeSpan left;
@@ -50,8 +53,9 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
             deadline ??= time.CreateTimer(_ => exit(), null, LeaveWithin, Timeout.InfiniteTimeSpan);
             left = LeaveWithin - time.GetElapsedTime(accepted.Value);
             // Copilot on #8507: shut with the ask, before the answer may stall on the pipe; LeaveAsync waits for the rest. Under
-            // this lock so a second ask cannot close twice: the close takes only PlannedStops' and the gate's locks, neither of
-            // which ever calls back here.
+            // this lock so a second ask cannot close twice. The close takes PlannedStops' and the gate's locks and also runs
+            // their callbacks (the lane pump's stop, a waiting restart's cancellation, a revoked lease's expiry, queued to the
+            // pool); none of them calls back here.
             if (first)
             {
                 try { closing = closeToNewWork(Grace); }
@@ -77,7 +81,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            Say($"handing over: new work was not shut out ({e.GetType().Name}); leaving all the same");
+            Say($"handing over: waiting for typing already under way ended in {e.GetType().Name}; leaving all the same");
         }
         try { stop(); }
         catch (Exception e) when (e is not OutOfMemoryException) { Say($"handing over: the stop failed ({e.GetType().Name}); the host exits at its deadline"); }
@@ -90,9 +94,10 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
-    // The real way out, at the deadline itself (Copilot on #8507: no exit handlers, which may hang, and no second wait).
-    // Exit code 0, a stop on purpose, so today's launcher does not start this version again (HostSupervisor): the
-    // supervisor starts the next host. Process.Kill would end it with -1, which the launcher reads as a crash.
+    // The real way out, at the deadline itself, with no second wait (Copilot on #8507). Exit code 0, a plain stop: today's
+    // launcher neither starts it again as a crash (HostSupervisor.IsCrash) nor as a restart, and the supervisor starts the
+    // next host. On Windows TerminateProcess runs no exit handlers, which may hang; elsewhere Environment.Exit runs them,
+    // and one that hangs there is left to the supervisor's end at HostSwitcher.HandOver.
     public static void ExitNow()
     {
         if (OperatingSystem.IsWindows()) { TerminateProcess(GetCurrentProcess(), 0); }
