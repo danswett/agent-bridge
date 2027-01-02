@@ -358,7 +358,7 @@ of this happens only where `update-owner.json` names the supervisor; elsewhere n
 `SupervisorHosts` (`AgentBridge.App.Core`) is the real `IHostProcesses`: what the update supervisor does to a host, and
 which hosts it sees. It starts `agent-bridge-host serve --profile <p>` itself, only from a version folder of its own
 installation (`slots\<version>-<sha256>`, never `current\`, never through a link anywhere on its path, and only while its
-payload passes a launch's check, `InstallStateFile.Pin`, held for as long as the host runs), with no launcher job and no stop-marker
+payload passes a launch's check, `InstallStateFile.Pin`, whose files the supervisor holds until it sees that host gone), with no launcher job and no stop-marker
 check. It sees this installation's serving hosts (not `mcp`, keeper or CLI runs of the same image), each by pid and exact
 start (`HostStart`); one it cannot read whole, or a host in this Windows session whose image it cannot read, makes the
 list unknown, never empty (a host in another session is another user's, never this installation's, and is skipped). It reads a host's

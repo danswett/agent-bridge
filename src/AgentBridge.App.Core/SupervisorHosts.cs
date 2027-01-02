@@ -42,6 +42,8 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
     // read whole: not knowing is not "no host", which would start a second one. One in another session is another user's.
     public IReadOnlyList<HostSeen>? Running()
     {
+        // Only leases taken before the list was read: a host started while it is read may not be in it yet.
+        var pinned = leases.Keys.ToArray();
         var hosts = new List<HostSeen>();
         foreach (var p in machine.Running())
         {
@@ -54,6 +56,8 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
             var version = folder?.Split('/') is ["slots", var name] ? VersionRef.FromFolderName(name)?.Version : null;
             hosts.Add(new(profile, p.Pid, HostStart.Of(at.UtcDateTime), version, folder));
         }
+        // A whole list is the one sure sight of a started host gone by itself (StartHost asks Alive of nothing): its lease goes.
+        foreach (var (pid, started) in pinned.Where(k => !hosts.Any(h => h.Pid == k.Item1 && h.Started == k.Item2))) { Release(pid, started); }
         return hosts;
     }
 
@@ -62,6 +66,8 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
     public bool End(int pid, long started) => machine.Kill(pid, started) && Release(pid, started);
 
     // A started host's payload lease (InstallStateFile.Pin), let go once that host is gone.
+    internal int Leased => leases.Count;
+
     bool Release(int pid, long started)
     {
         if (leases.TryRemove((pid, started), out var lease)) { lease.Dispose(); }
@@ -70,7 +76,7 @@ public sealed class SupervisorHosts(string root, SupervisorHosts.Machine machine
 
     // Only from a version folder of this installation (slots\<version>-<sha256>, which is all VersionRef.Valid admits: never
     // current\, never a path that leaves the root), never through a link anywhere on its path, and only while its payload
-    // passes a launch's own check, held as a launch holds it for as long as the host runs (InstallStateFile.Pin).
+    // passes a launch's own check, its files held until the host is seen gone (InstallStateFile.Pin).
     public HostSeen? Start(string profile, VersionRef version)
     {
         if (!ProfileFolders.IsValidProfile(profile) || !version.Valid) { log($"supervisor: no host is started for '{profile}' from {version.Folder}: not a profile and version folder of this installation"); return null; }

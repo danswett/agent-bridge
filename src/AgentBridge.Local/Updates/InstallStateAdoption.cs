@@ -99,9 +99,11 @@ public static partial class InstallStateFile
     public static IDisposable? Pin(string root, VersionRef version)
     {
         var held = new List<IDisposable>();
-        if (Reverify(root, version, held) == true) { return new Leases(held); }
-        held.ForEach(h => h.Dispose());
-        return null;
+        bool? pinned = null;
+        // Whatever was opened is let go unless all of it is handed over, an unexpected exception included.
+        try { pinned = Reverify(root, version, held); }
+        finally { if (pinned != true) { held.ForEach(h => h.Dispose()); } }
+        return pinned == true ? new Leases(held) : null;
     }
 
     sealed class Leases(List<IDisposable> held) : IDisposable { public void Dispose() => held.ForEach(h => h.Dispose()); }

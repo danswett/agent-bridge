@@ -107,9 +107,24 @@ public sealed class SupervisorHostsTests : IDisposable
         var info = Assert.Single(started);
         Assert.Equal((Path.Combine(folder, HostImage), folder), (info.FileName, info.WorkingDirectory));
         Assert.Equal(["serve", "--profile", "work"], info.ArgumentList);
-        // Its payload is held as a launch holds it, for as long as the host runs (a share lock only Windows enforces).
+        // Its payload is held until the host is seen gone (a share lock only Windows enforces).
         if (OperatingSystem.IsWindows()) { Assert.ThrowsAny<IOException>(() => File.WriteAllText(Path.Combine(folder, HostImage), "changed")); }
         Assert.True(hosts.End(42, Ticks));
+        File.WriteAllText(Path.Combine(folder, HostImage), "changed");
+    }
+
+    // UpdateSupervisor's StartHost keeps no host to ask Alive of: a host that leaves on its own is seen gone by a whole list.
+    [Fact]
+    public void A_started_host_missing_from_a_whole_list_has_its_payload_let_go()
+    {
+        var folder = Payload();
+        var hosts = Hosts();
+        hosts.Start("work", v2);
+        running.Add(Seen(42, folder, "serve --profile work"));
+        Assert.Equal((1, 1), (hosts.Running()!.Count, hosts.Leased));
+
+        running.Clear();
+        Assert.Equal((0, 0), (hosts.Running()!.Count, hosts.Leased));
         File.WriteAllText(Path.Combine(folder, HostImage), "changed");
     }
 
