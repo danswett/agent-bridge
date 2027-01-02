@@ -454,7 +454,9 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     {
         if (!Named(session)) { return HistoryResult.Gone; }
         if (Load(folder, session, out var failed) is not { Turns: { } saved } file) { return failed ?? HistoryResult.NotAvailable("keeper transcript unreadable"); }
-        var all = Split(saved, file.Steers);
+        // A steer is kept as a notification turn (Steer), but one with no sender is the person's own message typed while the turn ran: it
+        // is served as the person's prompt, never as a notification from an agent.
+        var all = Split(saved, file.Steers).Select((t, i) => Steer(saved[i]) && saved[i].Prompt is { From: null or UserMessageFrom.Person } ? t with { Kind = TurnKind.User } : t).ToList();
         var end = before is null ? all.Count : all.FindIndex(t => t.Id == before);
         if (end < 0) { return HistoryResult.StaleCursor; }
         var newestFirst = all.Take(end).Reverse().Take(Math.Clamp(limit, 1, HistoryLimits.MaxTurns)).ToList();

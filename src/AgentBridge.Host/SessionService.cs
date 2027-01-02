@@ -19,7 +19,7 @@ namespace AgentBridge.Host;
 // push.* ops, which register a device for notifications, go to the
 // PushNotifier, usage.* to the UsageService, and launch.options and session.launch to the
 // launcher (docs/protocol/v1-launch.md).
-public sealed class SessionService
+public sealed partial class SessionService
 {
     readonly ISessionSource source;
     readonly MachineInfo machine;
@@ -675,7 +675,9 @@ public sealed class SessionService
         static string Plain(string text) => text.ReplaceLineEndings("\n").Trim();
         if (activity is not { Turn: { } live, UserMessage: { } said } || turns[^1].Prompt is not { } prompt || turns.Any(t => t.Id == live)) { return turns; }
         var (kept, now) = (Plain(prompt.Text), Plain(said));
-        var same = kept == now || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
+        // Copilot's record of a prompt adds a line for each file sent with it, which the keeper's words never hold.
+        var bare = Plain(FileLines().Replace(now, ""));
+        var same = kept == now || kept == bare || (prompt.Truncated == true && now.StartsWith(kept, StringComparison.Ordinal))
             || (activity.UserMessageCut && Plain(Limits.KeepStart(prompt.Text, Limits.UserMessage)!) == now);
         if (!(kept.Length > 0 && same)) { return turns; }
         var named = turns[^1] with { LiveId = live };
@@ -692,6 +694,8 @@ public sealed class SessionService
         }
         return [.. turns.Take(turns.Count - 1), named];
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?:\n\[Resource link: [^\]\n]+\])+$")] private static partial System.Text.RegularExpressions.Regex FileLines();
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
     {
