@@ -338,3 +338,25 @@ three failed starts, or when no `Connected` arrives in 10 minutes while the prob
 (`CheckAfterFailedHost`) until a newer build is found ready. A host that connects, a relay that does not
 answer and a signed-out host end the watch quietly. There is no protocol change and no automatic
 downgrade (#568).
+
+## The supervisor's hand-over (#8403; not in use yet)
+
+`host.handover` ([local-pipe.md](protocol/local-pipe.md)) is the one stop that asks nothing. Every other stop is a
+request the host may refuse (a delivery or typing outlasting the fence, a typing worker whose end cannot be proven,
+another stop preparing, a headless turn for an update), and `HostSwitcher` ends the old host 3 s after asking whatever
+it answered. So `SupervisorHandOver` only leaves cleanly in that time:
+
+- **At the ask** it starts its own exit clock (2.5 s), then `PlannedStops.CloseForHandOverAsync` shuts the host to new
+  work for good: `DeliveryGate.CloseForGood` refuses deliveries, quiet leases and typing outside a delivery and revokes
+  an uncommitted quiet lease, restarts stop committing, the lane pump stops, and `HostInboxDelivery.Leaving` makes new
+  inbox replies, answers and held first prompts busy. Nothing given back later reopens any of it.
+- **After the answer** (or 500 ms after the ask, if the answer is stuck on the pipe) it waits at most 2 s for typing
+  already under way, then stops as an update's `host.stop` does: usage probes abandoned, the hook intake left for the
+  next host, keepers and consoles left running.
+- **At 2.5 s** it ends the process with exit code 0 (`TerminateProcess` on Windows), writing nothing first, so a stuck
+  log or exit handler cannot keep it and the launcher does not read a crash.
+
+It runs only where `update-owner.json` in the installation's root names the supervisor, read at each ask; elsewhere the
+op is `unknown op`. Before the supervisor may call it (#8405), #8796 must land: a restart committed just before the ask,
+a legacy `host.stop` already waiting for the fence, a 1 s drain while another stop holds it, and typing workers that
+outlive the host.

@@ -1,5 +1,8 @@
+using System.Text.Json;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Local;
 using AgentBridge.Local.Updates;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -186,4 +189,66 @@ public sealed class SupervisorHandOverTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    // host.handover on the pipe (HostControl). Dark: where the installation is not the supervisor's the op is not there at
+    // all, as on a host from before it.
+    [Fact]
+    public async Task Where_updates_are_not_the_supervisors_the_op_answers_as_a_host_without_it()
+    {
+        owns = false;
+        var channel = new AgentPipeLaunchTests.Chan();
+
+        Assert.Null(await Control(HandOver(Planned())).HandleAsync(channel, HostUpdateOps.HandOver, default));
+        Assert.Null(await new HostControl(Options()).HandleAsync(channel, HostUpdateOps.HandOver, default));
+
+        time.Advance(SupervisorHandOver.LeaveWithin + SupervisorHandOver.LeaveWithin);
+        Assert.Equal((0, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
+    }
+
+    // A headless session in a turn refuses an update's host.stop (PrepareUpdateStop answers null). host.handover asks no such thing.
+    [Fact]
+    public async Task The_op_answers_leaving_and_then_stops_where_an_updates_stop_is_refused_busy()
+    {
+        var control = Control(HandOver(Planned()));
+        var channel = new AgentPipeLaunchTests.Chan();
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => control.HandleAsync(channel, HostOps.Stop,
+            JsonSerializer.SerializeToElement(new { plannedReplacement = true })));
+        Assert.Equal(HostStopRequest.DeliveryBusy, refused.Message);
+
+        var reply = Assert.IsType<ChannelReply>(await control.HandleAsync(channel, HostUpdateOps.HandOver, default));
+
+        Assert.True(reply.RunsIfUnsent); // a hand-over the asker did not hear is still a hand-over
+        Assert.Equal(new HandOverResult(true, 2500), reply.Result);
+        Assert.Equal(0, Volatile.Read(ref stops));
+        await reply.Then(channel);
+        await stopped.Task.WaitAsync(Patience);
+    }
+
+    // Who may ask is the pipe's rule for every app-only op, unchanged: the supervisor is not yet a caller the host knows (#8405).
+    [Theory]
+    [InlineData(CallerKind.App, true)]
+    [InlineData(CallerKind.Agent, false)]
+    [InlineData(CallerKind.HostCli, false)]
+    [InlineData(CallerKind.Other, false)]
+    public async Task Only_the_app_the_host_already_accepts_may_ask(CallerKind kind, bool accepted)
+    {
+        var planned = Planned();
+        var handler = LocalApi.Handler(null!, Control(HandOver(planned)), new FixedCallerGuard(new Caller(kind, "the caller")));
+        var asking = handler(new AgentPipeLaunchTests.Chan(), HostUpdateOps.HandOver, default);
+
+        if (accepted) { Assert.IsType<ChannelReply>(await asking); }
+        else { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => asking)).Message); }
+        Assert.Equal(accepted, planned.HandedOver);
+    }
+
+    HostControl Control(SupervisorHandOver handOver) => new(Options()) { HandOver = handOver };
+
+    static HostControlOptions Options() => new()
+    {
+        Profile = "test", Folder = Path.GetTempPath(), Version = "0.1.0", Running = new(false),
+        Machine = new("machine", "Fixture", "windows", "0.1.0"),
+        SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { },
+        Stop = () => throw new InvalidOperationException("a hand-over stops through its own stop"), Restart = () => { },
+        PrepareStop = () => Task.FromResult<IDisposable?>(null), PrepareUpdateStop = (_, _, _) => Task.FromResult<IDisposable?>(null),
+    };
 }
