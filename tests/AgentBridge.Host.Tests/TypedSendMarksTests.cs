@@ -248,14 +248,14 @@ public sealed class TypedSendMarksTests : IDisposable
         var done = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
         for (var i = 0; i < TypedSendMarks.Most + 4; i++) { await Sent(done.InjectAsync(9, Keys())); }
         var typing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var last = marks.Over(new Typist(() => { typing.SetResult(); return new TaskCompletionSource<InjectionResult>().Task; })).InjectAsync(7, Keys());
+        _ = marks.Over(new Typist(() => { typing.SetResult(); return new TaskCompletionSource<InjectionResult>().Task; })).InjectAsync(7, Keys());
         for (var spin = 0; !typing.Task.IsCompleted && spin < 300; spin++) { time.Advance(TypedSendMarks.WriteWithin); await Task.Delay(10); }
+        await typing.Task.WaitAsync(Patience); // Copilot on #10797: the last send is typing, or the test fails here
 
         release.Set();
         await Settled(marks);
 
         Assert.Equal(7, Assert.Single(await Marks().Previous()).Pid);
-        Assert.False(last.IsCompleted);
     }
 
     // Copilot on #8508: a log that hangs keeps one task outstanding, not a chain that grows with every late mark.
